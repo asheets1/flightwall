@@ -1,0 +1,417 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#111A2E">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>FlightWall — Live ADS-B Glass Avionics</title>
+  <meta name="description" content="Live ADS-B Glass-Avionics Primary Flight Display, Radar Scope & Tail Watchlist.">
+  <link rel="icon" type="image/svg+xml" href="./icon.svg">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <!-- Night-mode safe brightness dimmer overlay (never drops below 20% visibility) -->
+  <div id="brightnessOverlay" class="brightness-overlay" aria-hidden="true"></div>
+
+  <div id="appShell" class="app-shell layout-responsive">
+    <!-- ================= TOP AVIONICS SOFTKEY BAR ================= -->
+    <header class="top-bezel">
+      <div class="brand-group">
+        <button id="btnPfdHome" class="brand-pill" title="Return to Primary Flight Display">
+          <span class="brand-dot" id="livePulseDot"></span>
+          <span class="brand-title">FLIGHTWALL</span>
+        </button>
+        <span class="location-chip" id="topLocationChip" title="Active Home Sector">Frederick, MD · 25 NM</span>
+      </div>
+
+      <nav class="softkey-bar" aria-label="Avionics Display Views">
+        <button class="softkey active" data-tab="pfd" id="tabPfd">
+          <span class="sk-label">PFD</span>
+        </button>
+        <button class="softkey sk-watch" data-tab="watchlist" id="tabWatch">
+          <span class="sk-dot" id="watchNavDot"></span>
+          <span class="sk-label" id="watchNavLabel">WCH 0/4</span>
+        </button>
+        <button class="softkey sk-mode" id="btnModePill" title="Click to resume Auto Closest #1">
+          <span class="sk-label" id="modePillLabel">CLOSEST #1</span>
+        </button>
+        <button class="softkey sk-map" data-tab="map" id="tabMap">
+          <span class="sk-label" id="mapNavLabel">MAP (00)</span>
+        </button>
+        <button class="softkey" data-tab="setup" id="tabSetup">
+          <span class="sk-label">SETUP</span>
+        </button>
+      </nav>
+    </header>
+
+    <!-- ================= WATCHLIST TRANSPONDER ALERT BANNER ================= -->
+    <div id="watchAlertBanner" class="watch-alert-banner hidden" role="status">
+      <div class="wa-left">
+        <span class="wa-badge" id="waBadge">XPDR ON</span>
+        <span class="wa-text" id="waText">N7153W active on ADS-B!</span>
+      </div>
+      <div class="wa-actions">
+        <button id="btnWaInspect" class="wa-btn wa-btn-view">LOCK PFD</button>
+        <button id="btnWaDismiss" class="wa-btn wa-btn-dismiss" title="Dismiss alert">✕</button>
+      </div>
+    </div>
+
+    <!-- ================= MAIN VIEWPORT ================= -->
+    <main class="main-stage" id="mainStage">
+
+      <!-- ==================== SCREEN 1: BENTO PRIMARY FLIGHT DISPLAY ==================== -->
+      <section class="screen-panel active" id="screenPfd" aria-label="Primary Flight Display">
+        <!-- Scrolling Cockpit Heading Tape + Relative Bearing Bug -->
+        <div class="heading-tape-wrap">
+          <canvas id="headingTapeCanvas" class="heading-tape-canvas"></canvas>
+        </div>
+
+        <!-- Scanning / Empty Airspace State -->
+        <div id="pfdEmptyState" class="pfd-empty-card hidden">
+          <div class="card-accent accent-cyan"></div>
+          <div class="empty-header">
+            <div class="radar-spinner"></div>
+            <div>
+              <h2 id="emptyTitle">SCANNING AIRSPACE</h2>
+              <p class="empty-sector" id="emptySectorText">Frederick, MD (25 NM)</p>
+            </div>
+          </div>
+          <div class="empty-meta-grid">
+            <div><span class="meta-k">HOME GPS</span><span class="meta-v mono" id="emptyGpsText">39.4065, -77.3458</span></div>
+            <div><span class="meta-k">DATA FEED</span><span class="meta-v mono" id="emptyFeedText">Connecting to ADS-B...</span></div>
+          </div>
+          <div class="empty-status-box">
+            <div class="status-line-1 mono" id="emptyApiStatus">Polling live ADS-B airspace...</div>
+            <div class="status-line-2 mono" id="emptyDetailStatus">Waiting for transponder replies</div>
+          </div>
+          <button id="btnEmptyPoll" class="btn-primary-lg">POLL ADS-B NOW</button>
+        </div>
+
+        <!-- Live Bento Grid -->
+        <div id="pfdBentoGrid" class="pfd-bento-grid">
+          <!-- Left Column: Identity + Origin/Destination/Type/Owner -->
+          <div class="pfd-col-left">
+            <!-- Aircraft Identity Card -->
+            <article class="bento-card identity-card" id="identityCard">
+              <div class="id-top-row">
+                <div class="status-tag" id="pfdStatusTag">
+                  <span class="status-dot" id="pfdStatusDot"></span>
+                  <span id="pfdStatusText">CLOSEST</span>
+                </div>
+                <div class="reg-age-meta mono" id="pfdRegAge">REG ----</div>
+              </div>
+              <div class="id-main-row">
+                <h1 class="callsign-display mono" id="pfdCallsign">SCANNING</h1>
+                <div class="id-badges">
+                  <span class="cat-badge mono hidden" id="pfdEmergencyBadge">EMERG</span>
+                  <span class="icao-type-badge mono" id="pfdIcaoType">----</span>
+                </div>
+              </div>
+            </article>
+
+            <!-- Origin / Destination + Aircraft Manufacturer/Type + Owner Card -->
+            <article class="bento-card route-card" id="routeCard">
+              <div class="route-vector-row" id="routeVectorRow">
+                <div class="airport-end">
+                  <span class="airport-code mono" id="pfdOriginCode">---</span>
+                  <span class="airport-city" id="pfdOriginCity">Origin</span>
+                </div>
+                <div class="route-arrow-wrap">
+                  <span class="airline-micro" id="pfdAirlineMicro">FLIGHT PLAN</span>
+                  <div class="route-vector-line">
+                    <div class="route-vector-fill" id="pfdRouteProgress" style="width: 50%"></div>
+                    <span class="route-plane-glyph">✈</span>
+                  </div>
+                </div>
+                <div class="airport-end airport-dest">
+                  <span class="airport-code dest-code mono" id="pfdDestCode">---</span>
+                  <span class="airport-city" id="pfdDestCity">Destination</span>
+                </div>
+              </div>
+
+              <!-- Direct / VFR Fallback Header when no scheduled airline route exists -->
+              <div class="route-vfr-row hidden" id="routeVfrRow">
+                <span class="route-vfr-title mono" id="pfdVfrTitle">VFR / PRIVATE</span>
+                <span class="route-vfr-sub" id="pfdVfrSub">Unscheduled / General Aviation</span>
+              </div>
+
+              <div class="card-divider"></div>
+
+              <div class="enrichment-rows">
+                <div class="enrich-row">
+                  <span class="enrich-tag tag-cyan mono">TYPE</span>
+                  <span class="enrich-val" id="pfdFullType">Loading aircraft type...</span>
+                </div>
+                <div class="enrich-row">
+                  <span class="enrich-tag tag-amber mono">OWNR</span>
+                  <span class="enrich-val enrich-owner" id="pfdOwner">Loading registered owner...</span>
+                </div>
+              </div>
+            </article>
+          </div>
+
+          <!-- Right Column: Aircraft Photo Card -->
+          <div class="pfd-col-right">
+            <article class="bento-card photo-card" id="photoCard" title="Click to enlarge aircraft photo">
+              <div class="photo-stage" id="photoStage">
+                <img id="pfdPhotoImg" class="aircraft-photo hidden" alt="Aircraft photograph" loading="eager">
+                <div id="pfdPhotoBlueprint" class="photo-blueprint">
+                  <div id="blueprintSvgWrap" class="blueprint-svg-wrap"></div>
+                  <span class="blueprint-caption mono" id="blueprintCaption">ADS-B TARGET PROFILE</span>
+                </div>
+                <div id="photoLoadingPill" class="photo-loading-pill hidden">LOADING PHOTO…</div>
+              </div>
+              <div class="photo-credit-bar">
+                <span id="photoCreditText">Planespotters.net / ADS-B DB</span>
+                <a id="photoSourceLink" class="photo-ext-link hidden" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">SOURCE ↗</a>
+              </div>
+            </article>
+          </div>
+
+          <!-- Telemetry Trio Row: Speed, Range & Bearing, Altitude -->
+          <div class="telemetry-row">
+            <article class="bento-card telem-card">
+              <div class="card-accent accent-green"></div>
+              <span class="telem-label">GROUND SPEED</span>
+              <div class="telem-value val-green mono" id="pfdSpeed">--- KT</div>
+              <div class="telem-sub mono" id="pfdSquawk">SQUAWK ----</div>
+            </article>
+
+            <article class="bento-card telem-card">
+              <div class="card-accent accent-cyan"></div>
+              <span class="telem-label">RANGE &amp; BEARING</span>
+              <div class="telem-value mono" id="pfdRange">--.- MI</div>
+              <div class="telem-sub val-cyan mono" id="pfdBearing">BRG ---° --</div>
+            </article>
+
+            <article class="bento-card telem-card">
+              <div class="card-accent accent-green" id="altAccentBar"></div>
+              <span class="telem-label" id="pfdAltLabel">ALTITUDE MSL</span>
+              <div class="telem-value mono" id="pfdAltitude">----- FT</div>
+              <div class="telem-sub val-green mono" id="pfdVrate">LEVEL FLIGHT</div>
+            </article>
+          </div>
+        </div>
+
+        <!-- Watchlist Quick Strip -->
+        <button class="watchlist-strip" id="pfdWatchStrip" type="button">
+          <div class="ws-left">
+            <span class="ws-dot" id="wsDot"></span>
+            <span class="ws-text mono" id="wsText">WATCHLIST (4 SAVED) — POLLING TRANSPONDERS…</span>
+          </div>
+          <span class="ws-action mono" id="wsAction">MANAGE &gt;</span>
+        </button>
+
+        <!-- Bottom PFD Navigation Dock -->
+        <footer class="bottom-dock">
+          <button class="dock-btn mono" id="btnPrevPlane" type="button">&lt; PREV</button>
+          <button class="dock-center" id="btnAutoCenter" type="button" title="Click to toggle Auto Closest #1">
+            <span class="dock-mid-top mono" id="dockMidTop">AUTO #1/0</span>
+            <span class="dock-mid-bot" id="dockMidBot">TRACKING NEAREST AIRCRAFT</span>
+          </button>
+          <button class="dock-btn mono" id="btnNextPlane" type="button">NEXT &gt;</button>
+        </footer>
+      </section>
+
+      <!-- ==================== SCREEN 2: MFD RADAR MAP ==================== -->
+      <section class="screen-panel" id="screenMap" aria-label="MFD Radar Scope">
+        <div class="subscreen-toolbar">
+          <button class="tool-btn tool-back mono" data-goto="pfd">&lt; PFD</button>
+          <button class="tool-btn tool-amber mono" id="btnMapZoom" title="Cycle Radar Zoom (0.5x / 1x / 2x)">RNG: 25 NM</button>
+          <div class="toolbar-status mono" id="mapSectorSummary">Frederick, MD (0)</div>
+          <button class="tool-btn tool-green mono" id="btnMapPoll">POLL</button>
+        </div>
+
+        <div class="mfd-body">
+          <div class="radar-canvas-card">
+            <canvas id="radarCanvas" class="radar-canvas"></canvas>
+            <div class="radar-legend mono">
+              <span><i class="lg-dot lg-green"></i>#1 CLOSEST</span>
+              <span><i class="lg-dot lg-amber"></i>SELECTED</span>
+              <span><i class="lg-dot lg-magenta"></i>WATCHLIST</span>
+              <span><i class="lg-dot lg-cyan"></i>TRAFFIC</span>
+            </div>
+          </div>
+
+          <!-- Nearby Traffic Quick-Select Table -->
+          <div class="mfd-traffic-list-card">
+            <div class="traffic-list-header">
+              <span class="mono">SECTOR TARGETS</span>
+              <span class="mono text-muted" id="trafficListCount">0 IN RANGE</span>
+            </div>
+            <div class="traffic-list-scroll" id="mfdTrafficList"></div>
+          </div>
+        </div>
+
+        <footer class="bottom-dock mfd-dock">
+          <div class="mfd-selected-readout">
+            <div class="mfd-sel-top mono" id="mfdSelTop">No local targets in range</div>
+            <div class="mfd-sel-bot mono" id="mfdSelBot">Tap POLL or increase scan radius</div>
+          </div>
+          <button class="tool-btn tool-cyan-pri mono" id="btnMfdOpenPfd">OPEN PFD</button>
+        </footer>
+      </section>
+
+      <!-- ==================== SCREEN 3: TAIL WATCHLIST ==================== -->
+      <section class="screen-panel" id="screenWatchlist" aria-label="Aircraft Tail Watchlist">
+        <div class="subscreen-toolbar">
+          <button class="tool-btn tool-back mono" data-goto="pfd">&lt; PFD</button>
+          <div class="toolbar-title">TAIL WATCHLIST</div>
+          <div class="toolbar-right-group">
+            <button class="tool-btn tool-green-pri mono" id="btnShowAddTail">+ ADD</button>
+            <button class="tool-btn tool-amber mono" id="btnWatchPoll">POLL</button>
+          </div>
+        </div>
+
+        <!-- Inline Add Tail Form -->
+        <form id="addTailForm" class="add-tail-bar hidden">
+          <input id="inputNewTail" type="text" maxlength="10" placeholder="Enter Tail / Reg (e.g. N7153W)" autocomplete="off" spellcheck="false" class="mono">
+          <button type="submit" class="tool-btn tool-green-pri mono">SAVE TAIL</button>
+          <button type="button" id="btnCancelAddTail" class="tool-btn mono">CANCEL</button>
+        </form>
+
+        <div id="watchlistBanner" class="watchlist-info-banner">
+          Global ADS-B transponder watch — alerts immediately when a saved tail powers on its transponder anywhere on the network.
+        </div>
+
+        <div id="watchlistGrid" class="watchlist-grid"></div>
+
+        <footer class="bottom-dock">
+          <span class="mono text-muted" id="watchlistFooterCount">4 / 16 SAVED</span>
+          <button class="tool-btn mono" id="btnResetDefaultWatch" title="Restore default tails (N1345G, N9616Q, N726JH, N7153W)">RESTORE DEFAULTS</button>
+        </footer>
+      </section>
+
+      <!-- ==================== SCREEN 4: SYSTEM SETUP ==================== -->
+      <section class="screen-panel" id="screenSetup" aria-label="System Setup">
+        <div class="subscreen-toolbar">
+          <button class="tool-btn tool-back mono" data-goto="pfd">&lt; PFD</button>
+          <div class="toolbar-title">SYSTEM SETUP</div>
+          <button class="tool-btn tool-green-pri mono" id="btnSaveSetup">SAVE &amp; POLL</button>
+        </div>
+
+        <div class="setup-scroll">
+          <div id="setupStatusToast" class="setup-toast hidden">Settings saved.</div>
+
+          <!-- Row 1: Home Location -->
+          <div class="setup-card">
+            <div class="setup-card-head">
+              <div>
+                <span class="setup-k">HOME LOCATION</span>
+                <h3 id="setupCityDisplay">Frederick, MD</h3>
+                <span class="setup-coords mono" id="setupCoordsDisplay">39.4065, -77.3458</span>
+              </div>
+              <div class="setup-btn-pair">
+                <button type="button" class="tool-btn tool-cyan-pri mono" id="btnBrowserGps">USE GPS</button>
+                <button type="button" class="tool-btn tool-green mono" id="btnAutoIp">AUTO IP</button>
+              </div>
+            </div>
+
+            <div class="city-search-row">
+              <input id="inputCitySearch" type="text" placeholder="Search city or airport (e.g. Frederick, MD or Leesburg, VA)..." autocomplete="off">
+              <button type="button" class="tool-btn tool-amber mono" id="btnSearchCity">SEARCH</button>
+            </div>
+            <div id="citySearchResults" class="city-results hidden"></div>
+
+            <div class="manual-latlon-row">
+              <label>LAT <input id="inputLat" type="number" step="0.0001" min="-90" max="90" class="mono"></label>
+              <label>LON <input id="inputLon" type="number" step="0.0001" min="-180" max="180" class="mono"></label>
+              <label>LABEL <input id="inputCityLabel" type="text" maxlength="36"></label>
+            </div>
+          </div>
+
+          <!-- Row 2: Scan Radius & Units -->
+          <div class="setup-card">
+            <div class="setup-row-inline">
+              <div>
+                <span class="setup-k">ADS-B SCAN RADIUS</span>
+                <div class="setup-big-val mono" id="setupRadiusVal">25 NM</div>
+              </div>
+              <div class="radius-controls">
+                <button type="button" class="tool-btn mono" id="btnRadMinus">- 5</button>
+                <button type="button" class="tool-btn mono rad-preset" data-rad="15">15</button>
+                <button type="button" class="tool-btn mono rad-preset" data-rad="25">25</button>
+                <button type="button" class="tool-btn mono rad-preset" data-rad="50">50</button>
+                <button type="button" class="tool-btn mono rad-preset" data-rad="100">100</button>
+                <button type="button" class="tool-btn mono" id="btnRadPlus">+ 5</button>
+              </div>
+            </div>
+
+            <div class="setup-row-inline mt-12">
+              <div>
+                <span class="setup-k">DISTANCE &amp; POLLING</span>
+                <div class="text-sub">PFD range readout &amp; refresh cadence</div>
+              </div>
+              <div class="seg-group">
+                <button type="button" class="seg-btn active mono" data-unit="mi" id="unitMi">MILES (MI)</button>
+                <button type="button" class="seg-btn mono" data-unit="nm" id="unitNm">NAUTICAL (NM)</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Row 3: Display Layout & Orientation (Matching Hosyond Portrait / Landscape + Web Split) -->
+          <div class="setup-card">
+            <span class="setup-k">DISPLAY ORIENTATION &amp; VIEWPORT</span>
+            <div class="text-sub mb-10">Switch between full responsive web dashboard, side-by-side PFD + Radar split, or authentic Hosyond 4.0" hardware frames</div>
+            <div class="seg-grid-4">
+              <button type="button" class="seg-btn active mono" data-layout="responsive">RESPONSIVE WEB</button>
+              <button type="button" class="seg-btn mono" data-layout="split">PFD + MAP SPLIT</button>
+              <button type="button" class="seg-btn mono" data-layout="landscape">480×320 LANDSCAPE</button>
+              <button type="button" class="seg-btn mono" data-layout="portrait">320×480 PORTRAIT</button>
+            </div>
+          </div>
+
+          <!-- Row 4: Brightness & Night Cockpit Preset -->
+          <div class="setup-card">
+            <div class="setup-row-inline">
+              <div>
+                <span class="setup-k">DISPLAY BRIGHTNESS</span>
+                <div class="setup-big-val mono" id="setupBrightVal">100%</div>
+              </div>
+              <div class="bright-controls">
+                <input id="inputBrightness" type="range" min="25" max="100" value="100">
+                <button type="button" class="tool-btn tool-amber mono" id="btnDayNight">NIGHT</button>
+                <button type="button" class="tool-btn tool-cyan mono" id="btnFullscreen">FULLSCREEN</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Row 5: Live Feed Telemetry & Optional Custom Relay -->
+          <div class="setup-card">
+            <span class="setup-k">ADS-B DATA FEED &amp; DIAGNOSTICS</span>
+            <div class="diag-grid mono">
+              <div><span>PRIMARY SOURCE</span><strong id="diagSource">opendata.adsb.fi</strong></div>
+              <div><span>LAST POLL</span><strong id="diagLastPoll">--</strong></div>
+              <div><span>AIRCRAFT IN SECTOR</span><strong id="diagCount">0</strong></div>
+              <div><span>YEAR CACHE</span><strong id="diagYearCache">0 HEX</strong></div>
+            </div>
+            <label class="relay-label">
+              <span>Optional Custom Cloudflare Worker Relay URL (leave blank for built-in browser CORS gateway):</span>
+              <input id="inputCustomRelay" type="url" placeholder="https://your-flightwall-relay.workers.dev" class="mono">
+            </label>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Photo Lightbox Modal -->
+  <div id="photoModal" class="photo-modal hidden" role="dialog" aria-label="Aircraft Photo Enlarged">
+    <div class="photo-modal-inner">
+      <img id="modalPhotoImg" alt="Enlarged aircraft photo">
+      <div class="photo-modal-bar">
+        <span id="modalPhotoCaption" class="mono"></span>
+        <button id="btnCloseModal" class="tool-btn mono">CLOSE ✕</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

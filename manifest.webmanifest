@@ -1,0 +1,19 @@
+{
+  "name": "FlightWall — Live ADS-B Glass Avionics",
+  "short_name": "FlightWall",
+  "description": "Web companion for the FlightWall ESP32 Glass-Avionics ADS-B Flight Tracker & Tail Watchlist.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0B111E",
+  "theme_color": "#111A2E",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
