@@ -736,7 +736,9 @@
     const cat = (ac.category || '').toUpperCase();
     const desc = (ac.desc || '').toUpperCase();
     const isHeli = cat === 'A7' || t.startsWith('EC') || t.startsWith('R44') || t.startsWith('UH') || t.startsWith('S76') || desc.includes('HELICOPTER') || desc.includes('BELL ');
-    const isProp = !isHeli && (
+    const isLightJet = /^C25|^C5\d\d|^C6\d\d|^C7\d\d|^E50P|^E55P|^SF50|^HDJT|^EA50|^LJ\d|^PRM1|^FA\d|^GLF|^CL\d/.test(t) ||
+      desc.includes('CITATION') || desc.includes('PHENOM') || desc.includes('LEARJET') || desc.includes('GULFSTREAM') || desc.includes('FALCON') || desc.includes('JET');
+    const isProp = !isHeli && !isLightJet && (
       cat === 'A1' || /^C1\d\d|^C20|^P28|^PA\d\d|^SR2|^BE\d\d|^DA4|^M20|^RV\d/.test(t) ||
       desc.includes('CESSNA 1') || desc.includes('SKYHAWK') || desc.includes('PIPER') || desc.includes('CIRRUS')
     );
