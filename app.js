@@ -20,7 +20,9 @@
 
   const MAX_WATCHLIST = 16;
   const TRAFFIC_POLL_MS = 10000;
-  const WATCH_POLL_MS = 12000;
+  const TRAFFIC_POLL_RELAY_MS = 15000;
+  const WATCH_POLL_MS = 15000;
+  const WATCH_POLL_RELAY_MS = 30000;
   const MANUAL_HOLD_MS = 60000;
   const STORAGE_KEY = 'flightwall_web_cfg_v1';
   const META_CACHE_KEY = 'flightwall_hex_meta_v1';
@@ -52,6 +54,7 @@
   const routeCache = new Map();              // callsign -> { valid, origin, originCity, originLat, originLon, dest, destCity, destLat, destLon, airline }
   const photoCache = new Map();              // key -> { url, credit, link }
   const inflightEnrich = new Set();
+  const checkedYearHexes = new Set();      // avoid repeated adsb.fi /hex lookups per session
 
   // Initialize watchlist entries from saved tails
   syncWatchlistEntries();
@@ -209,7 +212,43 @@
     return false;
   }
 
-  // ---------------- CORS-Safe Upstream JSON Fetcher ----------------
+  // ---------------- CORS-Safe Upstream JSON Fetcher + Rate-Limit Governor ----------------
+  const relayState = {
+    queue: Promise.resolve(),
+    lastReqMs: 0,
+    hostLastMs: new Map(),      // hostname -> timestamp
+    cooldownUntil: new Map(),   // key ('r.jina.ai' or upstream hostname) -> timestamp
+    strikes: new Map()          // key -> consecutive 429/503 count
+  };
+
+  function getCooldownRemainingSec(key) {
+    const until = relayState.cooldownUntil.get(key) || 0;
+    const diff = until - Date.now();
+    return diff > 0 ? Math.ceil(diff / 1000) : 0;
+  }
+
+  function benchHost(key, retryAfterSec = 0) {
+    const strikes = Math.min((relayState.strikes.get(key) || 0) + 1, 5);
+    relayState.strikes.set(key, strikes);
+    const expSec = Math.min(15 * Math.pow(2, strikes - 1), 180);
+    const waitSec = Math.max(expSec, Number.isFinite(retryAfterSec) ? retryAfterSec : 0);
+    relayState.cooldownUntil.set(key, Date.now() + waitSec * 1000);
+    return waitSec;
+  }
+
+  function clearHostStrikes(key) {
+    relayState.strikes.set(key, 0);
+    relayState.cooldownUntil.delete(key);
+  }
+
+  function makeHttpError(msg, status, isRelayLimit = false, retryAfterSec = 0) {
+    const err = new Error(msg);
+    err.status = status;
+    err.isRelayLimit = isRelayLimit;
+    err.retryAfterSec = retryAfterSec;
+    return err;
+  }
+
   // Extracts JSON cleanly whether returned directly OR wrapped by r.jina.ai's text envelope
   function extractEmbeddedJson(text) {
     if (!text) throw new Error('Empty response');
@@ -229,36 +268,84 @@
     return JSON.parse(body.slice(firstBrace, lastBrace + 1));
   }
 
-  async function fetchViaRelay(targetUrl, timeoutMs = 10000) {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-    try {
+  function fetchViaRelay(targetUrl, timeoutMs = 10000) {
+    const run = async () => {
       const relayBase = state.cfg.customRelay.replace(/\/+$/, '');
-      let fetchUrl;
-      if (relayBase) {
-        fetchUrl = relayBase.includes('?')
-          ? `${relayBase}${encodeURIComponent(targetUrl)}`
-          : `${relayBase}/?url=${encodeURIComponent(targetUrl)}`;
-      } else {
-        // Keyless CORS-enabled reader gateway verified with Access-Control-Allow-Origin for *.github.io
-        fetchUrl = `https://r.jina.ai/${targetUrl}`;
+      const usingPublicRelay = !relayBase;
+      const upstreamHost = (() => {
+        try { return new URL(targetUrl).hostname; } catch { return 'upstream'; }
+      })();
+
+      if (usingPublicRelay) {
+        const jinaWait = getCooldownRemainingSec('r.jina.ai');
+        if (jinaWait > 0) {
+          throw makeHttpError(`Relay rate-limited (${jinaWait}s cooldown)`, 429, true, jinaWait);
+        }
       }
-      const res = await fetch(fetchUrl, {
-        method: 'GET',
-        signal: ctrl.signal,
-        cache: 'no-store'
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const txt = await res.text();
-      if (txt.includes('Warning: Target URL returned error 429')) {
-        const err429 = new Error('HTTP 429');
-        err429.status = 429;
-        throw err429;
+      const hostWait = getCooldownRemainingSec(upstreamHost);
+      if (hostWait > 0) {
+        throw makeHttpError(`${upstreamHost} rate-limited (${hostWait}s cooldown)`, 429, false, hostWait);
       }
-      return extractEmbeddedJson(txt);
-    } finally {
-      clearTimeout(timer);
-    }
+
+      // Pace requests: keep keyless r.jina.ai < 18 req/min, and custom relay >= 1.2s per upstream host
+      const minGapMs = usingPublicRelay ? 3300 : 1200;
+      const lastMs = usingPublicRelay
+        ? relayState.lastReqMs
+        : (relayState.hostLastMs.get(upstreamHost) || 0);
+      const elapsed = Date.now() - lastMs;
+      if (elapsed < minGapMs) {
+        await new Promise((r) => setTimeout(r, minGapMs - elapsed));
+      }
+
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+      try {
+        const fetchUrl = relayBase
+          ? (relayBase.includes('?')
+              ? `${relayBase}${encodeURIComponent(targetUrl)}`
+              : `${relayBase}/?url=${encodeURIComponent(targetUrl)}`)
+          : `https://r.jina.ai/${targetUrl}`;
+
+        relayState.lastReqMs = Date.now();
+        relayState.hostLastMs.set(upstreamHost, relayState.lastReqMs);
+
+        const res = await fetch(fetchUrl, {
+          method: 'GET',
+          signal: ctrl.signal,
+          cache: 'no-store'
+        });
+
+        if (!res.ok) {
+          const retryAfter = parseInt(res.headers.get('Retry-After') || '0', 10) || 0;
+          if (res.status === 429 || res.status === 503) {
+            const key = usingPublicRelay ? 'r.jina.ai' : upstreamHost;
+            const waitSec = benchHost(key, retryAfter);
+            throw makeHttpError(`HTTP ${res.status} (${waitSec}s cooldown)`, res.status, usingPublicRelay, waitSec);
+          }
+          throw makeHttpError(`HTTP ${res.status}`, res.status, false, 0);
+        }
+
+        const txt = await res.text();
+        if (txt.includes('Warning: Target URL returned error 429')) {
+          const waitSec = benchHost(upstreamHost, 0);
+          throw makeHttpError(`${upstreamHost} HTTP 429 (${waitSec}s cooldown)`, 429, false, waitSec);
+        }
+        if (txt.includes('Warning: Target URL returned error 403') || txt.includes('Warning: Target URL returned error 503')) {
+          const waitSec = benchHost(upstreamHost, 0);
+          throw makeHttpError(`${upstreamHost} blocked/busy (${waitSec}s cooldown)`, 503, false, waitSec);
+        }
+
+        if (usingPublicRelay) clearHostStrikes('r.jina.ai');
+        clearHostStrikes(upstreamHost);
+        return extractEmbeddedJson(txt);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    const next = relayState.queue.then(run, run);
+    relayState.queue = next.catch(() => {});
+    return next;
   }
 
   async function fetchDirectJson(url, timeoutMs = 7000) {
@@ -364,20 +451,12 @@
         payload = await fetchViaRelay(fiUrl, 10500);
         state.lastSource = 'opendata.adsb.fi';
       } catch (fiErr) {
-        if (fiErr && fiErr.status === 429) {
-          await new Promise((r) => setTimeout(r, 1300 + Math.random() * 500));
-          try {
-            payload = await fetchViaRelay(fiUrl, 10500);
-            state.lastSource = 'opendata.adsb.fi';
-          } catch {
-            payload = null;
-          }
-        }
-        if (!payload) {
-          state.lastApiStatus = 'Primary busy — polling backup api.adsb.lol…';
-          payload = await fetchViaRelay(lolUrl, 10500);
-          state.lastSource = 'api.adsb.lol';
-        }
+        // If the shared relay itself is rate-limited, don't immediately hit backup through the same relay
+        if (fiErr && fiErr.isRelayLimit) throw fiErr;
+
+        state.lastApiStatus = 'Primary busy — polling backup api.adsb.lol…';
+        payload = await fetchViaRelay(lolUrl, 10500);
+        state.lastSource = 'api.adsb.lol';
       }
 
       const rawList = Array.isArray(payload.ac) ? payload.ac : (Array.isArray(payload.aircraft) ? payload.aircraft : []);
@@ -408,9 +487,18 @@
       const active = getActiveAircraft();
       if (active) enrichAircraft(active);
     } catch (err) {
-      state.isOnline = false;
-      state.lastApiStatus = 'ADS-B feed unreachable — retrying automatically';
-      state.lastDetailStatus = String(err && err.message ? err.message : err);
+      const isLimit = err && (err.status === 429 || err.status === 503);
+      state.isOnline = isLimit && state.flights.length > 0;
+      if (isLimit) {
+        const wait = err.retryAfterSec ? `${err.retryAfterSec}s` : 'soon';
+        state.lastApiStatus = `ADS-B rate-limited — cooling down (${wait})`;
+        state.lastDetailStatus = state.cfg.customRelay
+          ? String(err.message || err)
+          : 'Shared relay busy — add free Cloudflare Worker in SETUP for 10s polling';
+      } else {
+        state.lastApiStatus = 'ADS-B feed unreachable — retrying automatically';
+        state.lastDetailStatus = String(err && err.message ? err.message : err);
+      }
       renderAll();
     } finally {
       state.isPolling = false;
@@ -434,7 +522,8 @@
       let payload;
       try {
         payload = await fetchViaRelay(fiUrl, 10000);
-      } catch {
+      } catch (fiErr) {
+        if (fiErr && fiErr.isRelayLimit) throw fiErr;
         payload = await fetchViaRelay(lolUrl, 10000);
       }
       const list = Array.isArray(payload.ac) ? payload.ac : (Array.isArray(payload.aircraft) ? payload.aircraft : []);
@@ -514,12 +603,16 @@
     }
 
     // 2. On-demand Built-Year enrichment via single-hex opendata.adsb.fi if missing
+    //    (Skip if already checked this session, or if using shared keyless relay while busy)
     const yearKey = `yr:${hex}`;
-    if (!isValidBuiltYear(ac.builtYear) && !inflightEnrich.has(yearKey)) {
+    const relayBusy = !state.cfg.customRelay &&
+      (getCooldownRemainingSec('r.jina.ai') > 0 || getCooldownRemainingSec('opendata.adsb.fi') > 0);
+    if (!isValidBuiltYear(ac.builtYear) && !checkedYearHexes.has(hex) && !relayBusy && !inflightEnrich.has(yearKey)) {
       const cached = hexMetaCache[hex] || {};
       if (isValidBuiltYear(cached.year)) {
         ac.builtYear = cached.year;
       } else {
+        checkedYearHexes.add(hex);
         inflightEnrich.add(yearKey);
         fetchViaRelay(`https://opendata.adsb.fi/api/v2/hex/${hex.toLowerCase()}`, 8500)
           .then((data) => {
@@ -1824,15 +1917,26 @@
 
     // Immediate live airspace poll, followed by staggered Watchlist poll (avoids 1 req/s IP overlap)
     pollSectorTraffic();
-    setTimeout(pollWatchlist, 2200);
+    setTimeout(pollWatchlist, 3800);
 
-    setInterval(() => {
-      if (!document.hidden) pollSectorTraffic();
-    }, TRAFFIC_POLL_MS);
-
-    setInterval(() => {
-      if (!document.hidden) pollWatchlist();
-    }, WATCH_POLL_MS);
+    // Self-scheduling loops adapt cadence automatically between custom Worker (10s/15s)
+    // and shared keyless relay (15s/30s) so we stay well below rate limits.
+    const scheduleTraffic = () => {
+      const interval = state.cfg.customRelay ? TRAFFIC_POLL_MS : TRAFFIC_POLL_RELAY_MS;
+      setTimeout(async () => {
+        if (!document.hidden) await pollSectorTraffic();
+        scheduleTraffic();
+      }, interval);
+    };
+    const scheduleWatch = () => {
+      const interval = state.cfg.customRelay ? WATCH_POLL_MS : WATCH_POLL_RELAY_MS;
+      setTimeout(async () => {
+        if (!document.hidden) await pollWatchlist();
+        scheduleWatch();
+      }, interval);
+    };
+    scheduleTraffic();
+    scheduleWatch();
 
     // Smooth 1 Hz radar dead-reckoning & diagnostic clock tick
     setInterval(() => {
