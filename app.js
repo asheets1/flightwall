@@ -37,10 +37,13 @@
     manualSelectMs: 0,
     inspectingWatchTail: '',
     dismissedWatchTails: new Set(),
-    watchlist: [],          // [{ tail, activeOnAdsb, inFlight, data }]
+    watchlist: [],          // [{ tail, icaoHex, activeOnAdsb, inFlight, matchedNonHex, lastSeenMs, data }]
     mfdZoomIdx: 0,          // 0 = 1x, 1 = 0.5x, 2 = 2x
     lastSource: 'opendata.adsb.fi',
     lastPollMs: 0,
+    lastWatchPollMs: 0,
+    watchPollCycle: 0,
+    isWatchPolling: false,
     lastApiStatus: 'Initializing ADS-B airspace feed…',
     lastDetailStatus: 'Connecting to live transponder network',
     isOnline: true,
@@ -139,9 +142,23 @@
 
   function syncWatchlistEntries() {
     const prevMap = new Map(state.watchlist.map((w) => [w.tail, w]));
-    state.watchlist = state.cfg.watchTails.map((tail) => {
+    state.watchlist = state.cfg.watchTails.map((rawTail) => {
+      const tail = normalizeTail(rawTail);
+      const icaoHex = computeWatchHex(tail);
       const existing = prevMap.get(tail);
-      return existing || { tail, activeOnAdsb: false, inFlight: false, data: null };
+      if (existing) {
+        existing.icaoHex = icaoHex;
+        return existing;
+      }
+      return {
+        tail,
+        icaoHex,
+        activeOnAdsb: false,
+        inFlight: false,
+        matchedNonHex: false,
+        lastSeenMs: 0,
+        data: null
+      };
     });
   }
 
@@ -149,7 +166,85 @@
   function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
 
   function normalizeTail(s) {
-    return String(s || '').toUpperCase().replace(/[^A-Z0-9-]/g, '').trim();
+    const cleaned = String(s || '').toUpperCase().replace(/[^A-Z0-9-]/g, '').trim();
+    // Strip accidental hyphens on US N-numbers ("N-1345G" -> "N1345G") while keeping international hyphens ("C-FABC")
+    if (/^N-[1-9]/.test(cleaned)) return cleaned.replace(/-/g, '');
+    return cleaned;
+  }
+
+  function stripTailKey(s) {
+    return String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  }
+
+  function cleanHexCode(rawHex) {
+    return String(rawHex || '').replace(/^[\s~]+/, '').trim().toUpperCase();
+  }
+
+  function isSixCharHex(s) {
+    return /^[0-9A-F]{6}$/.test(String(s || '').trim().toUpperCase());
+  }
+
+  // Deterministic FAA Mode-S 24-bit ICAO hex encoder for US N-numbers (N1..N99999 -> A00001..ADF7C7).
+  // Allows detecting broadcasting US watchlist aircraft even when tar1090-db lacks "r" or flight != tail.
+  function usTailToIcaoHex(tail) {
+    const t = stripTailKey(tail);
+    if (t.length < 2 || t.length > 6 || t[0] !== 'N' || t[1] < '1' || t[1] > '9') return '';
+
+    const FAA_ALPHA = 'ABCDEFGHJKLMNPQRSTUVWXYZ'; // 24 valid letters (no I or O)
+    let i = 1;
+    while (i < t.length && t[i] >= '0' && t[i] <= '9') i++;
+    const digits = t.slice(1, i);
+    const suffix = t.slice(i);
+    if (digits.length < 1 || digits.length > 5 || suffix.length > 2 || digits.length + suffix.length > 5) {
+      return '';
+    }
+    const sIdx = [];
+    for (const ch of suffix) {
+      const idx = FAA_ALPHA.indexOf(ch);
+      if (idx < 0) return '';
+      sIdx.push(idx);
+    }
+
+    const WEIGHTS = [101711, 10111, 951, 35, 1];
+    let offset = (Number(digits[0]) - 1) * WEIGHTS[0];
+    for (let d = 1; d < digits.length; d++) {
+      const suffixSpace = d <= 3 ? 601 : 25;
+      offset += suffixSpace + Number(digits[d]) * WEIGHTS[d];
+    }
+    if (sIdx.length === 1) {
+      const step = digits.length <= 3 ? 25 : 1;
+      offset += 1 + sIdx[0] * step;
+    } else if (sIdx.length === 2) {
+      offset += 1 + sIdx[0] * 25 + 1 + sIdx[1];
+    }
+    return (0xA00001 + offset).toString(16).toUpperCase().padStart(6, '0');
+  }
+
+  function computeWatchHex(tail) {
+    const usHex = usTailToIcaoHex(tail);
+    if (usHex) return usHex;
+    const stripped = stripTailKey(tail);
+    return isSixCharHex(stripped) ? stripped : '';
+  }
+
+  function matchesWatchEntry(entry, rawHex, rawReg, rawCallsign) {
+    const targetKey = stripTailKey(entry.tail);
+    if (targetKey.length < 2) return { matched: false, byHex: false };
+
+    const objHex = cleanHexCode(rawHex);
+    if (entry.icaoHex && objHex && objHex === entry.icaoHex) {
+      return { matched: true, byHex: true };
+    }
+    const regKey = stripTailKey(rawReg);
+    const csKey = stripTailKey(rawCallsign);
+    const hit = (regKey.length > 0 && regKey === targetKey) ||
+                (csKey.length > 0 && csKey === targetKey);
+    return { matched: hit, byHex: false };
+  }
+
+  function isWatchedAircraft(ac) {
+    if (!ac) return false;
+    return state.watchlist.some((w) => matchesWatchEntry(w, ac.hex, ac.reg, ac.callsign).matched);
   }
 
   function haversineMiles(lat1, lon1, lat2, lon2) {
@@ -434,6 +529,92 @@
     };
   }
 
+  // Ranks airborne/moving local aircraft ahead of stationary ground transponders (matching firmware)
+  function compareLocalTargets(a, b) {
+    if (a.onGround !== b.onGround) return a.onGround ? 1 : -1;
+    return a.distMiles - b.distMiles;
+  }
+
+  function applyWatchlistMatch(entry, rawObj, normAc, byHex) {
+    const wasActive = entry.activeOnAdsb;
+    const wasAir = entry.inFlight;
+    const prev = entry.data;
+
+    const ac = normAc ? { ...normAc } : normalizeAircraft(rawObj);
+    if (!ac) return { newlyActivated: false };
+
+    const rawWasTisb = String((rawObj && rawObj.hex) || '').trim().startsWith('~');
+    if ((rawWasTisb || !ac.hex) && entry.icaoHex) {
+      ac.hex = entry.icaoHex;
+    }
+    if (!ac.reg || ac.reg === ac.hex) {
+      ac.reg = entry.tail;
+    }
+    if (!ac.callsign || ac.callsign.startsWith('~')) {
+      ac.callsign = entry.tail;
+    }
+
+    // Preserve enriched metadata across polls if a backup feed omitted optional fields
+    if (prev) {
+      if (!isValidBuiltYear(ac.builtYear) && isValidBuiltYear(prev.builtYear)) ac.builtYear = prev.builtYear;
+      if (!ac.desc && prev.desc) ac.desc = prev.desc;
+      if (!ac.ownOp && prev.ownOp) ac.ownOp = prev.ownOp;
+      if (!ac.type && prev.type) ac.type = prev.type;
+    }
+    applyCachedMetaToObject(ac);
+
+    const nowAir = !ac.onGround && (ac.alt > 100 || ac.speed > 35);
+    entry.activeOnAdsb = true;
+    entry.inFlight = nowAir;
+    entry.matchedNonHex = !byHex;
+    entry.lastSeenMs = Date.now();
+    entry.data = ac;
+
+    return { newlyActivated: !wasActive || (!wasAir && nowAir) };
+  }
+
+  function evaluateWatchlistAutoLock(newlyTriggeredEntry = null) {
+    // Re-arm dismissed tails once their transponder powers off
+    for (const dismissed of Array.from(state.dismissedWatchTails)) {
+      const w = state.watchlist.find((x) => x.tail === dismissed);
+      if (!w || !w.activeOnAdsb) state.dismissedWatchTails.delete(dismissed);
+    }
+
+    // Rising-edge priority: a watched aircraft that JUST turned on its transponder (or took off) claims lock!
+    if (newlyTriggeredEntry && newlyTriggeredEntry.activeOnAdsb) {
+      state.dismissedWatchTails.delete(newlyTriggeredEntry.tail);
+      state.inspectingWatchTail = newlyTriggeredEntry.tail;
+      if (newlyTriggeredEntry.data) enrichAircraft(newlyTriggeredEntry.data);
+      return;
+    }
+
+    if (state.inspectingWatchTail) {
+      const cur = state.watchlist.find((x) => x.tail === state.inspectingWatchTail);
+      if (!cur || !cur.activeOnAdsb || !cur.data) {
+        state.inspectingWatchTail = '';
+      } else {
+        return;
+      }
+    }
+
+    if (!state.autoClosestMode) return;
+
+    // Lock onto best active un-dismissed watchlist transponder (airborne first, then closest distance)
+    let best = null;
+    for (const w of state.watchlist) {
+      if (!w.activeOnAdsb || !w.data || state.dismissedWatchTails.has(w.tail)) continue;
+      if (!best ||
+          (w.inFlight && !best.inFlight) ||
+          (w.inFlight === best.inFlight && (w.data.distMiles || Infinity) < (best.data.distMiles || Infinity))) {
+        best = w;
+      }
+    }
+    if (best) {
+      state.inspectingWatchTail = best.tail;
+      if (best.data) enrichAircraft(best.data);
+    }
+  }
+
   // ---------------- Live ADS-B Sector Poll ----------------
   async function pollSectorTraffic() {
     if (state.isPolling) return;
@@ -462,16 +643,42 @@
       const rawList = Array.isArray(payload.ac) ? payload.ac : (Array.isArray(payload.aircraft) ? payload.aircraft : []);
       const maxMiles = radiusNm * 1.15078 * 1.08;
 
-      const parsed = rawList
-        .map(normalizeAircraft)
-        .filter((ac) => ac && ac.hasPos && ac.distMiles <= maxMiles)
-        .sort((a, b) => a.distMiles - b.distMiles)
-        .slice(0, 45);
+      // 1) Immediately cross-match raw sector feed against Watchlist (by Mode-S ICAO hex, tail reg, or callsign),
+      //    allowing up to 90s seen window & pre-GPS ramp transponders just like the 4x4 firmware!
+      syncWatchlistEntries();
+      let localWatchTrigger = null;
+      if (state.watchlist.length > 0) {
+        for (const raw of rawList) {
+          const seenSec = Number(raw.seen ?? 0);
+          if (seenSec > 90) continue;
+          for (const entry of state.watchlist) {
+            const hit = matchesWatchEntry(entry, raw.hex, raw.r, raw.flight);
+            if (hit.matched) {
+              const res = applyWatchlistMatch(entry, raw, null, hit.byHex);
+              if (res.newlyActivated && !localWatchTrigger) localWatchTrigger = entry;
+            }
+          }
+        }
+      }
 
-      state.flights = parsed;
+      // 2) Filter fresh airborne/ground local sector traffic (skip >30s ghost positions so landed planes don't hold #1)
+      const parsed = [];
+      for (const raw of rawList) {
+        const seenSec = Number(raw.seen ?? 0);
+        const seenPosSec = Number(raw.seen_pos ?? seenSec);
+        if (seenSec > 28 || seenPosSec > 35) continue;
+        const ac = normalizeAircraft(raw);
+        if (ac && ac.hasPos && ac.distMiles <= maxMiles) {
+          parsed.push(ac);
+        }
+      }
+      parsed.sort(compareLocalTargets);
+      const topSector = parsed.slice(0, 45);
+
+      state.flights = topSector;
       state.isOnline = true;
       state.lastPollMs = Date.now();
-      state.lastApiStatus = `${parsed.length} aircraft within ${radiusNm} NM`;
+      state.lastApiStatus = `${topSector.length} aircraft within ${radiusNm} NM`;
       state.lastDetailStatus = `Source: ${state.lastSource} · Updated ${new Date().toLocaleTimeString()}`;
 
       // Expire manual selection back to Auto Closest #1 after timeout
@@ -479,9 +686,11 @@
         state.autoClosestMode = true;
       }
 
-      if (state.autoClosestMode || !parsed.some((f) => f.hex === state.selectedHex)) {
-        state.selectedHex = parsed.length ? parsed[0].hex : '';
+      if (state.autoClosestMode || !topSector.some((f) => f.hex === state.selectedHex)) {
+        state.selectedHex = topSector.length ? topSector[0].hex : '';
       }
+
+      evaluateWatchlistAutoLock(localWatchTrigger);
 
       renderAll();
       const active = getActiveAircraft();
@@ -506,66 +715,120 @@
     }
   }
 
-  // ---------------- Global Multi-Tail Watchlist Poll ----------------
-  async function pollWatchlist() {
+  // ---------------- Global Multi-Modal Watchlist Poll (ICAO Hex + Reg + Callsign) ----------------
+  async function fetchWatchlistEndpoint(fiPath, lolPath) {
+    const fiUrl = `https://opendata.adsb.fi/api/v2/${fiPath}`;
+    const lolUrl = `https://api.adsb.lol/v2/${lolPath}`;
+    try {
+      return await fetchViaRelay(fiUrl, 10000);
+    } catch (fiErr) {
+      if (fiErr && fiErr.isRelayLimit) throw fiErr;
+      return await fetchViaRelay(lolUrl, 10000);
+    }
+  }
+
+  async function pollWatchlist(thorough = false) {
+    if (state.isWatchPolling) return false;
     syncWatchlistEntries();
     if (!state.watchlist.length) {
       renderAll();
-      return;
+      return true;
     }
 
-    const regs = state.watchlist.map((w) => w.tail).join(',');
-    const fiUrl = `https://opendata.adsb.fi/api/v2/registration/${encodeURIComponent(regs)}`;
-    const lolUrl = `https://api.adsb.lol/v2/reg/${encodeURIComponent(regs)}`;
+    state.isWatchPolling = true;
+    state.watchPollCycle++;
+    const seen = new Set();
+    let newlyTriggered = null;
+    let anyEndpointOk = false;
+
+    const ingestPayload = (payload) => {
+      const list = Array.isArray(payload?.ac) ? payload.ac : (Array.isArray(payload?.aircraft) ? payload.aircraft : []);
+      for (const raw of list) {
+        const seenSec = Number(raw.seen ?? 0);
+        if (seenSec > 90) continue; // Allow low-rate ground/ramp Mode-S & UAT squitters up to 90s
+        for (const entry of state.watchlist) {
+          const hit = matchesWatchEntry(entry, raw.hex, raw.r, raw.flight);
+          if (hit.matched) {
+            const res = applyWatchlistMatch(entry, raw, null, hit.byHex);
+            seen.add(entry.tail);
+            if (res.newlyActivated && !newlyTriggered) newlyTriggered = entry;
+          }
+        }
+      }
+    };
 
     try {
-      let payload;
-      try {
-        payload = await fetchViaRelay(fiUrl, 10000);
-      } catch (fiErr) {
-        if (fiErr && fiErr.isRelayLimit) throw fiErr;
-        payload = await fetchViaRelay(lolUrl, 10000);
-      }
-      const list = Array.isArray(payload.ac) ? payload.ac : (Array.isArray(payload.aircraft) ? payload.aircraft : []);
-      const byReg = new Map();
-      for (const raw of list) {
-        const ac = normalizeAircraft(raw);
-        if (ac && ac.reg) byReg.set(ac.reg, ac);
+      // 1) Primary multi-hex query for all US N-numbers & 6-char ICAO hex entries.
+      //    Queries readsb's primary Mode-S index directly — catches aircraft even without "r" in tar1090-db
+      //    or when flying under an airline/charter/CAP callsign, in a single relay call!
+      const hexList = state.watchlist.map((w) => w.icaoHex.toLowerCase()).filter(Boolean);
+      if (hexList.length > 0) {
+        const hexCsv = encodeURIComponent(hexList.join(','));
+        const payload = await fetchWatchlistEndpoint(`hex/${hexCsv}`, `hex/${hexCsv}`);
+        anyEndpointOk = true;
+        ingestPayload(payload);
       }
 
-      let newlyTriggered = null;
+      // 2) Multi-registration query for non-US tails, active non-hex/TIS-B targets, or thorough/periodic sweep
+      const hasCustomRelay = Boolean(state.cfg.customRelay);
+      const doPeriodicFallback = thorough ||
+        (hasCustomRelay ? (state.watchPollCycle % 3 === 1) : (state.watchPollCycle % 4 === 1)) ||
+        !anyEndpointOk;
+
+      const regTargets = state.watchlist
+        .filter((w) => !seen.has(w.tail) && (!w.icaoHex || w.matchedNonHex || doPeriodicFallback))
+        .map((w) => w.tail);
+
+      if (regTargets.length > 0) {
+        const regCsv = encodeURIComponent(regTargets.join(','));
+        const payload = await fetchWatchlistEndpoint(`registration/${regCsv}`, `reg/${regCsv}`);
+        anyEndpointOk = true;
+        ingestPayload(payload);
+      }
+
+      // 3) Multi-callsign query for non-hex callsign entries, active TIS-B targets, or manual thorough sweep
+      const doCsFallback = thorough || (hasCustomRelay && (state.watchPollCycle % 3 === 2));
+      const csTargets = state.watchlist
+        .filter((w) => !seen.has(w.tail) && (!w.icaoHex || w.matchedNonHex || doCsFallback))
+        .map((w) => stripTailKey(w.tail))
+        .filter((s) => s.length >= 2);
+
+      if (csTargets.length > 0) {
+        const csCsv = encodeURIComponent(csTargets.join(','));
+        const payload = await fetchWatchlistEndpoint(`callsign/${csCsv}`, `callsign/${csCsv}`);
+        anyEndpointOk = true;
+        ingestPayload(payload);
+      }
+
+      if (!anyEndpointOk) return false;
+
+      // 4) Graceful expiration (45s grace window on background polls prevents single-packet ramp dropouts)
+      const nowMs = Date.now();
       for (const entry of state.watchlist) {
-        const match = byReg.get(entry.tail) || state.flights.find((f) => f.reg === entry.tail);
-        const wasActive = entry.activeOnAdsb;
-        if (match) {
-          entry.activeOnAdsb = true;
-          entry.inFlight = !match.onGround && (match.alt > 0 || match.speed >= 40);
-          entry.data = match;
-          if (!wasActive && !state.dismissedWatchTails.has(entry.tail)) {
-            newlyTriggered = entry;
-          }
-        } else {
-          entry.activeOnAdsb = false;
-          entry.inFlight = false;
-          entry.data = null;
-          // Reset dismissal once transponder turns off so next flight triggers fresh alert
-          state.dismissedWatchTails.delete(entry.tail);
-          if (state.inspectingWatchTail === entry.tail) {
-            state.inspectingWatchTail = '';
+        if (!seen.has(entry.tail)) {
+          const graceValid = !thorough && entry.activeOnAdsb && entry.lastSeenMs > 0 && (nowMs - entry.lastSeenMs < 45000);
+          if (!graceValid) {
+            entry.activeOnAdsb = false;
+            entry.inFlight = false;
+            entry.matchedNonHex = false;
+            entry.data = null;
+            state.dismissedWatchTails.delete(entry.tail);
+            if (state.inspectingWatchTail === entry.tail) {
+              state.inspectingWatchTail = '';
+            }
           }
         }
       }
 
-      // Auto-surface Watchlist alert banner (and auto-lock if on PFD in auto mode, just like firmware!)
-      if (newlyTriggered) {
-        if (state.autoClosestMode && !state.inspectingWatchTail) {
-          state.inspectingWatchTail = newlyTriggered.tail;
-          if (newlyTriggered.data) enrichAircraft(newlyTriggered.data);
-        }
-      }
+      state.lastWatchPollMs = Date.now();
+      evaluateWatchlistAutoLock(newlyTriggered);
       renderAll();
+      return true;
     } catch {
-      // Keep last known watchlist state quietly on transient error
+      // Preserve last known watchlist state quietly on transient rate-limit/network error
+      return false;
+    } finally {
+      state.isWatchPolling = false;
     }
   }
 
@@ -774,16 +1037,23 @@
     });
   }
 
+  function applyCachedMetaToObject(f) {
+    if (!f || !f.hex) return;
+    const cached = hexMetaCache[f.hex.toUpperCase()];
+    if (!cached) return;
+    if (!isValidBuiltYear(f.builtYear) && isValidBuiltYear(cached.year)) f.builtYear = cached.year;
+    if (!f.desc && cached.desc) f.desc = cached.desc;
+    if (!f.ownOp && cached.ownOp) f.ownOp = cached.ownOp;
+    if (!f.reg && cached.reg) f.reg = cached.reg;
+    if (!f.type && cached.icaoType) f.type = cached.icaoType;
+  }
+
   function applyCachedMetaToFlight(hex) {
     const cached = hexMetaCache[hex];
     if (!cached) return;
     const apply = (f) => {
       if (!f || f.hex !== hex) return;
-      if (!isValidBuiltYear(f.builtYear) && isValidBuiltYear(cached.year)) f.builtYear = cached.year;
-      if (!f.desc && cached.desc) f.desc = cached.desc;
-      if (!f.ownOp && cached.ownOp) f.ownOp = cached.ownOp;
-      if (!f.reg && cached.reg) f.reg = cached.reg;
-      if (!f.type && cached.icaoType) f.type = cached.icaoType;
+      applyCachedMetaToObject(f);
     };
     state.flights.forEach(apply);
     state.watchlist.forEach((w) => apply(w.data));
@@ -1032,18 +1302,26 @@
     ctx.arc(cx, cy, 2.5, 0, Math.PI * 2);
     ctx.fill();
 
-    // Plot aircraft targets (with gentle dead-reckoning between 10s polls)
+    // Plot aircraft targets (including any active watchlist aircraft within radar range even during low-rate ramp squitters)
     const cosLat = Math.cos(state.cfg.lat * Math.PI / 180);
-    const watchSet = new Set(state.cfg.watchTails);
     const activeAc = getActiveAircraft();
     const hitboxes = [];
     const labelBoxes = [];
     const now = Date.now();
 
+    const radarTargets = [...state.flights];
+    const seenRadarHex = new Set(state.flights.map((f) => f.hex));
+    for (const w of state.watchlist) {
+      if (w.activeOnAdsb && w.data && w.data.hasPos && !seenRadarHex.has(w.data.hex)) {
+        radarTargets.push(w.data);
+        seenRadarHex.add(w.data.hex);
+      }
+    }
+
     // Draw markers back-to-front so #1 closest & selected draw on top, but precompute screen coords
     const plotted = [];
-    for (let i = 0; i < state.flights.length; i++) {
-      const f = state.flights[i];
+    for (let i = 0; i < radarTargets.length; i++) {
+      const f = radarTargets[i];
       if (!f.hasPos) continue;
 
       const dtSec = clamp((now - state.lastPollMs) / 1000, 0, 12);
@@ -1063,9 +1341,10 @@
       if (Math.hypot(sx - cx, sy - cy) > maxR - 6) continue;
 
       const isSel = !!(activeAc && activeAc.hex === f.hex);
-      const isWatched = !!(f.reg && watchSet.has(f.reg));
-      const priority = isSel ? 3 : isWatched ? 2 : i === 0 ? 1 : 0;
-      const col = isSel ? '#FBBF24' : isWatched ? '#A78BFA' : i === 0 ? '#34D399' : '#38BDF8';
+      const isWatched = isWatchedAircraft(f);
+      const isClosestLocal = i === 0 && state.flights.length > 0 && state.flights[0].hex === f.hex;
+      const priority = isSel ? 3 : isWatched ? 2 : isClosestLocal ? 1 : 0;
+      const col = isSel ? '#FBBF24' : isWatched ? '#A78BFA' : isClosestLocal ? '#34D399' : '#38BDF8';
       plotted.push({ f, sx, sy, isSel, isWatched, priority, col });
     }
 
@@ -1449,10 +1728,9 @@
       return;
     }
 
-    const watchSet = new Set(state.cfg.watchTails);
     listEl.innerHTML = state.flights.map((f, idx) => {
       const isSel = active && active.hex === f.hex;
-      const isWatched = f.reg && watchSet.has(f.reg);
+      const isWatched = isWatchedAircraft(f);
       const col = isSel ? 'var(--c-amber)' : isWatched ? 'var(--c-magenta)' : idx === 0 ? 'var(--c-green)' : 'var(--c-cyan)';
       const altTxt = f.onGround ? 'GND' : f.alt >= 18000 ? `FL${Math.round(f.alt / 100)}` : `${f.alt.toLocaleString()} FT`;
       const typeDesc = buildAircraftTypeDisplay(f);
@@ -1487,7 +1765,9 @@
       const cls = w.inFlight ? 'wc-airborne' : w.activeOnAdsb ? 'wc-ground' : '';
       const badgeCls = w.inFlight ? 'air' : w.activeOnAdsb ? 'gnd' : 'off';
       const badgeTxt = w.inFlight ? 'AIRBORNE' : w.activeOnAdsb ? 'ON GROUND' : 'OFFLINE';
-      let detailTxt = 'Awaiting ADS-B transponder…';
+      let detailTxt = w.icaoHex
+        ? `Awaiting ADS-B transponder (ICAO ${w.icaoHex})…`
+        : 'Awaiting ADS-B transponder…';
       if (w.activeOnAdsb && w.data) {
         const d = w.data;
         if (d.hasPos) {
@@ -1545,6 +1825,14 @@
   }
 
   // ---------------- Navigation & Interactive Handlers ----------------
+  function formatWatchStatusSummary(ok) {
+    const activeCnt = state.watchlist.filter((w) => w.activeOnAdsb).length;
+    if (!ok) {
+      return 'ADS-B Watchlist poll cooling down or offline — preserving last known transponder state.';
+    }
+    return `Live ADS-B Watchlist: ${activeCnt} active / ${state.watchlist.length} watched · Mode-S ICAO Hex + Reg + Callsign (${new Date().toLocaleTimeString()})`;
+  }
+
   function switchTab(tab) {
     state.activeTab = tab;
     document.querySelectorAll('.softkey[data-tab]').forEach((b) => {
@@ -1554,11 +1842,30 @@
     const map = { pfd: 'screenPfd', map: 'screenMap', watchlist: 'screenWatchlist', setup: 'screenSetup' };
     $(map[tab] || 'screenPfd').classList.add('active');
     renderAll();
+
+    if (tab === 'watchlist' && state.watchlist.length > 0 && Date.now() - state.lastWatchPollMs > 8000) {
+      $('watchlistBanner').textContent = 'Checking live global ADS-B transponders (Mode-S Hex + Reg + Callsign)…';
+      pollWatchlist(true).then((ok) => {
+        $('watchlistBanner').textContent = formatWatchStatusSummary(ok);
+      });
+    }
   }
 
   function selectFlightByHex(hex, openPfd = false) {
+    const wHit = state.watchlist.find((w) => w.activeOnAdsb && w.data && w.data.hex === hex);
+    if (wHit && !state.flights.some((x) => x.hex === hex)) {
+      state.inspectingWatchTail = wHit.tail;
+      state.dismissedWatchTails.delete(wHit.tail);
+      enrichAircraft(wHit.data);
+      if (openPfd) switchTab('pfd');
+      else renderAll();
+      return;
+    }
     const f = state.flights.find((x) => x.hex === hex);
     if (!f) return;
+    if (state.inspectingWatchTail) {
+      state.dismissedWatchTails.add(state.inspectingWatchTail);
+    }
     state.inspectingWatchTail = '';
     state.autoClosestMode = false;
     state.manualSelectMs = Date.now();
@@ -1570,6 +1877,9 @@
 
   function stepAircraft(delta) {
     if (!state.flights.length) return;
+    if (state.inspectingWatchTail) {
+      state.dismissedWatchTails.add(state.inspectingWatchTail);
+    }
     state.inspectingWatchTail = '';
     state.autoClosestMode = false;
     state.manualSelectMs = Date.now();
@@ -1581,6 +1891,9 @@
   }
 
   function resetAutoClosest() {
+    if (state.inspectingWatchTail) {
+      state.dismissedWatchTails.add(state.inspectingWatchTail);
+    }
     state.inspectingWatchTail = '';
     state.autoClosestMode = true;
     if (state.flights.length) {
@@ -1689,13 +2002,18 @@
       if (!$('addTailForm').classList.contains('hidden')) $('inputNewTail').focus();
     });
     $('btnCancelAddTail').addEventListener('click', () => $('addTailForm').classList.add('hidden'));
-    $('btnWatchPoll').addEventListener('click', () => pollWatchlist());
+    $('btnWatchPoll').addEventListener('click', async () => {
+      $('watchlistBanner').textContent = 'Polling global ADS-B transponders (Mode-S Hex + Reg + Callsign)…';
+      const ok = await pollWatchlist(true);
+      $('watchlistBanner').textContent = formatWatchStatusSummary(ok);
+    });
 
-    $('addTailForm').addEventListener('submit', (e) => {
+    $('addTailForm').addEventListener('submit', async (e) => {
       e.preventDefault();
       const tail = normalizeTail($('inputNewTail').value);
-      if (tail.length < 3) return;
-      if (state.cfg.watchTails.includes(tail)) {
+      const minLen = /^N[1-9]/.test(tail) ? 2 : 3;
+      if (tail.length < minLen) return;
+      if (state.cfg.watchTails.some((t) => stripTailKey(t) === stripTailKey(tail))) {
         $('watchlistBanner').textContent = `${tail} is already in your Watchlist.`;
         return;
       }
@@ -1708,9 +2026,16 @@
       syncWatchlistEntries();
       $('inputNewTail').value = '';
       $('addTailForm').classList.add('hidden');
-      $('watchlistBanner').textContent = `Added ${tail} — polling global ADS-B transponders…`;
+      const hexNote = computeWatchHex(tail);
+      $('watchlistBanner').textContent = `Added ${tail}${hexNote ? ` (ICAO ${hexNote})` : ''} — polling global ADS-B transponders…`;
       renderWatchlist();
-      pollWatchlist();
+      const ok = await pollWatchlist(true);
+      const added = state.watchlist.find((w) => w.tail === tail);
+      if (added && added.activeOnAdsb) {
+        $('watchlistBanner').textContent = `${tail} added — LIVE ON ADS-B!`;
+      } else {
+        $('watchlistBanner').textContent = formatWatchStatusSummary(ok);
+      }
     });
 
     $('watchlistGrid').addEventListener('click', (e) => {
@@ -1729,11 +2054,12 @@
         const tail = card.dataset.watchTail;
         const w = state.watchlist.find((x) => x.tail === tail);
         if (w && w.activeOnAdsb && w.data) {
+          state.dismissedWatchTails.delete(tail);
           state.inspectingWatchTail = tail;
           enrichAircraft(w.data);
           switchTab('pfd');
         } else {
-          $('watchlistBanner').textContent = `${tail} is currently offline (transponder not transmitting).`;
+          $('watchlistBanner').textContent = `${tail}${w && w.icaoHex ? ` (ICAO ${w.icaoHex})` : ''} is currently offline (transponder not transmitting).`;
         }
       }
     });
