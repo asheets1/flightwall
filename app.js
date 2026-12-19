@@ -769,10 +769,70 @@
         ingestPayload(payload);
       }
 
-      // 2) Multi-registration query for non-US tails, active non-hex/TIS-B targets, or thorough/periodic sweep
+      // 2) FAA SWIM / 978 MHz UAT + Global Multi-Reg Fallback for any unseen tails!
+      //    Catches low-altitude 978 MHz UAT GA aircraft (e.g. Cessna 172s tracked by FAA ground towers
+      //    like F-BDWU1 / F-BDWY1) even when outside volunteer 1090ES / ADS-R receiver coverage!
+      const unseenRegTargets = state.watchlist
+        .filter((w) => !seen.has(w.tail))
+        .map((w) => w.tail)
+        .filter((t) => t.length >= 2);
+
+      if (unseenRegTargets.length > 0) {
+        const regCsv = encodeURIComponent(unseenRegTargets.join(','));
+        const faaUrl = `https://data-cloud.flightradar24.com/zones/fcgi/feed.js?reg=${regCsv}&faa=1&satellite=1&mlat=1&flarm=1&adsb=1&gnd=1&air=1&vehicles=0&estimated=1&gliders=1&stats=0`;
+        try {
+          const faaData = await fetchViaRelay(faaUrl, 9500);
+          if (faaData && typeof faaData === 'object') {
+            anyEndpointOk = true;
+            const nowSec = Date.now() / 1000;
+            for (const [k, v] of Object.entries(faaData)) {
+              if (k === 'full_count' || k === 'version' || !Array.isArray(v) || v.length < 15) continue;
+              const tsSec = Number(v[10] || 0);
+              if (tsSec > 0 && (nowSec - tsSec) > 120) continue; // Ignore powered-off / landed stale tracks
+              const synthRaw = {
+                hex: String(v[0] || ''),
+                lat: Number(v[1]),
+                lon: Number(v[2]),
+                track: Number(v[3] || 0),
+                alt_baro: Number(v[14]) === 1 ? 'ground' : Number(v[4] || 0),
+                gs: Number(v[5] || 0),
+                squawk: String(v[6] || ''),
+                t: String(v[8] || ''),
+                r: String(v[9] || ''),
+                vrate: Number(v[15] || 0),
+                baro_rate: Number(v[15] || 0),
+                flight: String(v[16] || v[9] || ''),
+                seen: tsSec > 0 ? Math.max(0, nowSec - tsSec) : 0
+              };
+              const origCode = String(v[11] || '').trim().toUpperCase();
+              const destCode = String(v[12] || '').trim().toUpperCase();
+              for (const entry of state.watchlist) {
+                const hit = matchesWatchEntry(entry, synthRaw.hex, synthRaw.r, synthRaw.flight);
+                if (hit.matched) {
+                  const res = applyWatchlistMatch(entry, synthRaw, null, false);
+                  seen.add(entry.tail);
+                  if (origCode && destCode && entry.data && entry.data.callsign && !routeCache.has(entry.data.callsign)) {
+                    routeCache.set(entry.data.callsign, {
+                      valid: true,
+                      origin: origCode,
+                      originCity: 'FAA Departure',
+                      dest: destCode,
+                      destCity: 'FAA Destination',
+                      airline: 'FAA SWIM / 978 UAT'
+                    });
+                  }
+                  if (res.newlyActivated && !newlyTriggered) newlyTriggered = entry;
+                }
+              }
+            }
+          }
+        } catch { /* fall through to registration/callsign check if needed */ }
+      }
+
+      // 3) Multi-registration & multi-callsign query for non-US tails, active non-hex/TIS-B targets, or thorough sweep
       const hasCustomRelay = Boolean(state.cfg.customRelay);
       const doPeriodicFallback = thorough ||
-        (hasCustomRelay ? (state.watchPollCycle % 3 === 1) : (state.watchPollCycle % 4 === 1)) ||
+        (hasCustomRelay ? (state.watchPollCycle % 3 === 0) : (state.watchPollCycle % 4 === 0)) ||
         !anyEndpointOk;
 
       const regTargets = state.watchlist
@@ -786,7 +846,6 @@
         ingestPayload(payload);
       }
 
-      // 3) Multi-callsign query for non-hex callsign entries, active TIS-B targets, or manual thorough sweep
       const doCsFallback = thorough || (hasCustomRelay && (state.watchPollCycle % 3 === 2));
       const csTargets = state.watchlist
         .filter((w) => !seen.has(w.tail) && (!w.icaoHex || w.matchedNonHex || doCsFallback))
