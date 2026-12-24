@@ -482,7 +482,7 @@
     }
 
     const speed = Number.isFinite(Number(a.gs)) ? Math.round(Number(a.gs)) : 0;
-    const track = Number.isFinite(Number(a.track))
+    const track = a.track != null && a.track !== '' && Number.isFinite(Number(a.track))
       ? ((Math.round(Number(a.track)) % 360) + 360) % 360
       : (Number.isFinite(Number(a.true_heading)) ? Math.round(Number(a.true_heading)) % 360 : 0);
     const vrate = Number.isFinite(Number(a.baro_rate))
@@ -519,6 +519,7 @@
       alt,
       speed,
       track,
+      trackKnown: a.track != null && a.track !== '' && Number.isFinite(Number(a.track)),
       vrate,
       squawk,
       category,
@@ -1264,11 +1265,146 @@
     ctx.fillText(`${String(Math.round(headingDeg) % 360).padStart(3, '0')}°`, midX, 19);
   }
 
-  // ---------------- Canvas 2: Interactive MFD Radar Scope ----------------
+  // ---------------- Canvas 2: North-up geographic MFD ----------------
+  const mfdView = { basemap: true, labels: true, vectors: true, tiles: new Map() };
+  const NM_PER_RAD = 3440.065;
+  const DEG = Math.PI / 180;
+  const MAP_TILE = 256;
+  const MAP_MAX_LAT = 85.05112878;
+
   function getMfdRangeNm() {
     if (state.mfdZoomIdx === 1) return Math.max(5, Math.round(state.cfg.radiusNm / 2));
     if (state.mfdZoomIdx === 2) return Math.min(150, state.cfg.radiusNm * 2);
     return state.cfg.radiusNm;
+  }
+
+  function mfdMercator(lat, lon) {
+    const phi = clamp(lat, -MAP_MAX_LAT, MAP_MAX_LAT) * DEG;
+    return { x: (lon + 180) / 360, y: (1 - Math.asinh(Math.tan(phi)) / Math.PI) / 2 };
+  }
+
+  function mfdDestination(lat, lon, bearing, nm) {
+    const phi = lat * DEG, lambda = lon * DEG, az = bearing * DEG, d = nm / NM_PER_RAD;
+    const nextPhi = Math.asin(clamp(Math.sin(phi) * Math.cos(d) + Math.cos(phi) * Math.sin(d) * Math.cos(az), -1, 1));
+    const nextLambda = lambda + Math.atan2(Math.sin(az) * Math.sin(d) * Math.cos(phi), Math.cos(d) - Math.sin(phi) * Math.sin(nextPhi));
+    return { lat: nextPhi / DEG, lon: ((nextLambda / DEG + 540) % 360) - 180 };
+  }
+
+  function mfdProjection(w, h, rangeNm) {
+    const cx = w / 2, cy = h / 2;
+    const outer = Math.max(20, Math.min(w, h) / 2 - 33);
+    const pxPerNm = outer / rangeNm;
+    const polar = Math.abs(state.cfg.lat) + rangeNm / 60 > 82;
+    const center = mfdMercator(state.cfg.lat, state.cfg.lon);
+    const worldPx = pxPerNm * 2 * Math.PI * NM_PER_RAD * Math.max(0.01, Math.cos(state.cfg.lat * DEG));
+    const project = (lat, lon) => {
+      if (polar) {
+        const distance = haversineMiles(state.cfg.lat, state.cfg.lon, lat, lon) / 1.15078;
+        const az = bearingDeg(state.cfg.lat, state.cfg.lon, lat, lon) * DEG;
+        return { x: cx + Math.sin(az) * distance * pxPerNm, y: cy - Math.cos(az) * distance * pxPerNm };
+      }
+      const p = mfdMercator(lat, lon);
+      const dx = p.x - center.x - Math.round(p.x - center.x);
+      return { x: cx + dx * worldPx, y: cy + (p.y - center.y) * worldPx };
+    };
+    return { cx, cy, outer, pxPerNm, center, worldPx, project, polar };
+  }
+
+  function mfdGetTile(z, x, y) {
+    const key = z + '/' + x + '/' + y;
+    let entry = mfdView.tiles.get(key);
+    if (entry && !(entry.status === 'error' && Date.now() - entry.failedAt > 120000)) {
+      // Keep the recently used map tiles in memory so polling does not reload them.
+      mfdView.tiles.delete(key);
+      mfdView.tiles.set(key, entry);
+      return entry;
+    }
+    entry = { img: new Image(), status: 'loading', failedAt: 0 };
+    mfdView.tiles.set(key, entry);
+    while (mfdView.tiles.size > 128) mfdView.tiles.delete(mfdView.tiles.keys().next().value);
+    entry.img.onload = () => { entry.status = 'ready'; };
+    entry.img.onerror = () => { entry.status = 'error'; entry.failedAt = Date.now(); };
+    entry.img.src = 'https://basemaps.cartocdn.com/dark_all/' + key + '.png';
+    return entry;
+  }
+
+  function drawMfdBasemap(ctx, w, h, p) {
+    ctx.fillStyle = '#11191e';
+    ctx.fillRect(0, 0, w, h);
+    if (!mfdView.basemap || p.polar) {
+      // Geographic traffic projection is retained if cartography is hidden or unavailable.
+      ctx.strokeStyle = '#1c2b32';
+      ctx.lineWidth = 1;
+      const step = Math.max(30, p.outer / 3);
+      ctx.beginPath();
+      for (let x = p.cx % step; x < w; x += step) { ctx.moveTo(x, 0); ctx.lineTo(x, h); }
+      for (let y = p.cy % step; y < h; y += step) { ctx.moveTo(0, y); ctx.lineTo(w, y); }
+      ctx.stroke();
+      return p.polar && mfdView.basemap ? 'POLAR SCOPE' : 'SCOPE';
+    }
+    // Render the map and ADS-B traffic in the same Web Mercator coordinate system.
+    const z = clamp(Math.round(Math.log2(p.worldPx / MAP_TILE)), 1, 17);
+    const n = 2 ** z, tileSize = p.worldPx / n;
+    const left = p.cx - p.center.x * p.worldPx;
+    const top = p.cy - p.center.y * p.worldPx;
+    let ready = 0, loading = 0, failed = 0;
+    for (let tx = Math.floor(-left / tileSize); tx <= Math.floor((w - left) / tileSize); tx++) {
+      for (let ty = Math.max(0, Math.floor(-top / tileSize)); ty <= Math.min(n - 1, Math.floor((h - top) / tileSize)); ty++) {
+        const tile = mfdGetTile(z, ((tx % n) + n) % n, ty);
+        if (tile.status === 'ready') {
+          // Slight overlap avoids subpixel seams between tiles.
+          ctx.drawImage(tile.img, left + tx * tileSize, top + ty * tileSize, tileSize + 0.5, tileSize + 0.5);
+          ready++;
+        } else if (tile.status === 'loading') loading++;
+        else failed++;
+      }
+    }
+    ctx.fillStyle = 'rgba(9, 22, 26, .14)';
+    ctx.fillRect(0, 0, w, h);
+    return loading ? 'MAP LOADING' : failed ? (ready ? 'MAP PARTIAL' : 'MAP UNAVAILABLE') : ready ? 'MAP' : 'SCOPE';
+  }
+
+  function mfdText(ctx, txt, x, y, color, size = 11, align = 'left', weight = 700) {
+    ctx.font = weight + ' ' + size + 'px "JetBrains Mono", monospace';
+    ctx.textAlign = align;
+    ctx.textBaseline = 'alphabetic';
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = 'rgba(5, 11, 16, .94)';
+    ctx.strokeText(txt, x, y);
+    ctx.fillStyle = color;
+    ctx.fillText(txt, x, y);
+  }
+
+  function drawMfdAircraft(ctx, x, y, track, col, selected, onGround) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(track * DEG);
+    ctx.strokeStyle = '#071116';
+    ctx.lineWidth = 3;
+    ctx.lineJoin = 'round';
+    ctx.fillStyle = selected ? '#fff9e7' : col;
+    ctx.beginPath();
+    if (onGround) {
+      ctx.rect(-4, -4, 8, 8);
+    } else {
+      // Original simplified top-down airframe symbol, aligned with reported track.
+      ctx.moveTo(0, -11); ctx.lineTo(2, -5); ctx.lineTo(2, -2);
+      ctx.lineTo(10, 4); ctx.lineTo(10, 6); ctx.lineTo(2, 3);
+      ctx.lineTo(2, 7); ctx.lineTo(5, 10); ctx.lineTo(5, 11);
+      ctx.lineTo(0, 9); ctx.lineTo(-5, 11); ctx.lineTo(-5, 10);
+      ctx.lineTo(-2, 7); ctx.lineTo(-2, 3); ctx.lineTo(-10, 6);
+      ctx.lineTo(-10, 4); ctx.lineTo(-2, -2); ctx.lineTo(-2, -5);
+      ctx.closePath();
+    }
+    ctx.stroke();
+    ctx.fill();
+    ctx.restore();
+    if (selected) {
+      ctx.strokeStyle = '#FBBF24';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(x, y, 15, 0, Math.PI * 2); ctx.stroke();
+    }
   }
 
   function drawRadarMap() {
@@ -1277,208 +1413,161 @@
     const rect = canvas.getBoundingClientRect();
     if (rect.width < 40 || rect.height < 40) return;
 
-    const dpr = window.devicePixelRatio || 1;
-    canvas.width = Math.round(rect.width * dpr);
-    canvas.height = Math.round(rect.height * dpr);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = rect.width, h = rect.height;
+    const bw = Math.round(w * dpr), bh = Math.round(h * dpr);
+    if (canvas.width !== bw || canvas.height !== bh) { canvas.width = bw; canvas.height = bh; }
     const ctx = canvas.getContext('2d');
-    ctx.scale(dpr, dpr);
-
-    const w = rect.width;
-    const h = rect.height;
-    const cx = w / 2;
-    const cy = h / 2;
-    const maxR = Math.max(60, Math.min(w, h) / 2 - 18);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     const rangeNm = getMfdRangeNm();
-    const rangeMi = rangeNm * 1.15078;
+    const p = mfdProjection(w, h, rangeNm);
+    const { cx, cy, project } = p;
+    const layerStatus = drawMfdBasemap(ctx, w, h, p);
+    const age = state.lastPollMs ? Math.round((Date.now() - state.lastPollMs) / 1000) : null;
+    const feed = age == null ? 'FEED PENDING' : !state.isOnline || age > 45 ? 'FEED STALE · ' + age + 's' : 'ADS-B · ' + age + 's';
+    const statusEl = $('mapDisplayStatus');
+    statusEl.textContent = layerStatus + '  |  ' + feed;
+    statusEl.classList.toggle('map-warning', layerStatus.includes('UNAVAILABLE') || layerStatus.includes('PARTIAL') || feed.includes('STALE'));
+    $('mapAttribution').hidden = !mfdView.basemap || p.polar;
 
-    ctx.clearRect(0, 0, w, h);
-
-    // Scope disk
-    ctx.fillStyle = '#0D1829';
-    ctx.strokeStyle = '#2D4263';
-    ctx.lineWidth = 1.8;
-    ctx.beginPath();
-    ctx.arc(cx, cy, maxR, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-
-    // Inner range rings
-    ctx.strokeStyle = '#243A5A';
-    ctx.lineWidth = 1;
-    ctx.setLineDash([5, 5]);
-    [1 / 3, 2 / 3].forEach((frac) => {
+    // Geodesic rings keep their nautical-mile meaning even when the basemap is zoomed.
+    const inner = rangeNm / 2;
+    [inner, rangeNm].forEach((nm, i) => {
+      ctx.strokeStyle = i ? 'rgba(135, 194, 192, .74)' : 'rgba(139, 185, 183, .52)';
+      ctx.lineWidth = i ? 1.4 : 1;
+      ctx.setLineDash(i ? [] : [4, 5]);
       ctx.beginPath();
-      ctx.arc(cx, cy, maxR * frac, 0, Math.PI * 2);
-      ctx.stroke();
+      for (let angle = 0; angle <= 360; angle += 3) {
+        const r = mfdDestination(state.cfg.lat, state.cfg.lon, angle, nm);
+        const pt = project(r.lat, r.lon);
+        if (angle === 0) ctx.moveTo(pt.x, pt.y); else ctx.lineTo(pt.x, pt.y);
+      }
+      ctx.closePath(); ctx.stroke();
+      ctx.setLineDash([]);
+      const r = mfdDestination(state.cfg.lat, state.cfg.lon, 135, nm);
+      const pt = project(r.lat, r.lon);
+      mfdText(ctx, (rangeNm > state.cfg.radiusNm && nm === state.cfg.radiusNm ? 'SCAN ' : '') + (Number.isInteger(nm) ? nm : nm.toFixed(1)) + ' NM', pt.x + 3, pt.y + 13, '#a9c7c7', 10, 'left', 600);
     });
-    ctx.setLineDash([]);
 
-    // Crosshairs
-    ctx.strokeStyle = '#1A2B44';
-    ctx.beginPath();
-    ctx.moveTo(cx - maxR + 4, cy);
-    ctx.lineTo(cx + maxR - 4, cy);
-    ctx.moveTo(cx, cy - maxR + 4);
-    ctx.lineTo(cx, cy + maxR - 4);
-    ctx.stroke();
-
-    // Degree tick marks around perimeter
     for (let d = 0; d < 360; d += 15) {
-      const rad = (d - 90) * Math.PI / 180;
-      const inner = d % 45 === 0 ? maxR - 8 : maxR - 4;
-      ctx.strokeStyle = d % 90 === 0 ? '#38BDF8' : '#2D4263';
-      ctx.beginPath();
-      ctx.moveTo(cx + Math.cos(rad) * inner, cy + Math.sin(rad) * inner);
-      ctx.lineTo(cx + Math.cos(rad) * maxR, cy + Math.sin(rad) * maxR);
-      ctx.stroke();
+      const a = mfdDestination(state.cfg.lat, state.cfg.lon, d, rangeNm);
+      const b = mfdDestination(state.cfg.lat, state.cfg.lon, d, rangeNm * (d % 30 === 0 ? .955 : .978));
+      const q = project(a.lat, a.lon), r = project(b.lat, b.lon);
+      ctx.strokeStyle = d % 90 === 0 ? '#c3e6e5' : 'rgba(159, 203, 201, .66)';
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(q.x, q.y); ctx.lineTo(r.x, r.y); ctx.stroke();
+      if (d % 90 === 0) {
+        const label = ['N', 'E', 'S', 'W'][d / 90];
+        const offset = mfdDestination(state.cfg.lat, state.cfg.lon, d, rangeNm * 1.095);
+        const l = project(offset.lat, offset.lon);
+        mfdText(ctx, label, clamp(l.x, 12, w - 12), clamp(l.y + 4, 13, h - 5), '#d1f1ef', 12, 'center');
+      }
     }
 
-    // Cardinals & ring labels
-    ctx.font = '800 12px "JetBrains Mono", monospace';
-    ctx.textAlign = 'center';
-    ctx.fillStyle = '#38BDF8';
-    ctx.fillText('N', cx, cy - maxR + 20);
-    ctx.fillStyle = '#7B8EA8';
-    ctx.fillText('S', cx, cy + maxR - 11);
-    ctx.fillText('E', cx + maxR - 15, cy + 4);
-    ctx.fillText('W', cx - maxR + 15, cy + 4);
-
-    ctx.font = '600 10px "JetBrains Mono", monospace';
-    ctx.textAlign = 'left';
-    ctx.fillStyle = '#7B8EA8';
-    ctx.fillText(`${Math.round(rangeNm / 3)}NM`, cx + 5, cy - maxR / 3 + 12);
-    ctx.fillText(`${Math.round((rangeNm * 2) / 3)}NM`, cx + 5, cy - (maxR * 2) / 3 + 12);
-
-    // Home station bullseye
-    ctx.strokeStyle = '#38BDF8';
-    ctx.lineWidth = 1.6;
+    // Fixed ground receiver, not an ownship aircraft.
+    ctx.strokeStyle = '#e1f4f1';
+    ctx.lineWidth = 1.4;
     ctx.beginPath();
     ctx.arc(cx, cy, 6, 0, Math.PI * 2);
+    ctx.moveTo(cx - 11, cy); ctx.lineTo(cx + 11, cy);
+    ctx.moveTo(cx, cy - 11); ctx.lineTo(cx, cy + 11);
     ctx.stroke();
-    ctx.fillStyle = '#F1F5F9';
-    ctx.beginPath();
-    ctx.arc(cx, cy, 2.5, 0, Math.PI * 2);
-    ctx.fill();
+    mfdText(ctx, 'HOME', cx, cy + 23, '#d1f1ef', 9, 'center');
 
-    // Plot aircraft targets (including any active watchlist aircraft within radar range even during low-rate ramp squitters)
-    const cosLat = Math.cos(state.cfg.lat * Math.PI / 180);
-    const activeAc = getActiveAircraft();
-    const hitboxes = [];
-    const labelBoxes = [];
-    const now = Date.now();
-
+    const active = getActiveAircraft();
     const radarTargets = [...state.flights];
-    const seenRadarHex = new Set(state.flights.map((f) => f.hex));
-    for (const w of state.watchlist) {
-      if (w.activeOnAdsb && w.data && w.data.hasPos && !seenRadarHex.has(w.data.hex)) {
-        radarTargets.push(w.data);
-        seenRadarHex.add(w.data.hex);
+    const seen = new Set(radarTargets.map(f => f.hex));
+    for (const watch of state.watchlist) {
+      if (watch.activeOnAdsb && watch.data && watch.data.hasPos && !seen.has(watch.data.hex)) {
+        radarTargets.push(watch.data);
+        seen.add(watch.data.hex);
       }
     }
 
-    // Draw markers back-to-front so #1 closest & selected draw on top, but precompute screen coords
+    const now = Date.now();
     const plotted = [];
-    for (let i = 0; i < radarTargets.length; i++) {
-      const f = radarTargets[i];
-      if (!f.hasPos) continue;
-
-      const dtSec = clamp((now - state.lastPollMs) / 1000, 0, 12);
-      let lat = f.lat;
-      let lon = f.lon;
-      if (!f.onGround && f.speed > 25) {
-        const distNm = (f.speed * dtSec) / 3600;
-        const trkRad = f.track * Math.PI / 180;
-        lat += (distNm * Math.cos(trkRad)) / 60;
-        lon += (distNm * Math.sin(trkRad)) / (60 * Math.max(0.2, cosLat));
-      }
-
-      const dyMi = (lat - state.cfg.lat) * 69.0;
-      const dxMi = (lon - state.cfg.lon) * 69.0 * cosLat;
-      const sx = cx + (dxMi / rangeMi) * maxR;
-      const sy = cy - (dyMi / rangeMi) * maxR;
-      if (Math.hypot(sx - cx, sy - cy) > maxR - 6) continue;
-
-      const isSel = !!(activeAc && activeAc.hex === f.hex);
-      const isWatched = isWatchedAircraft(f);
-      const isClosestLocal = i === 0 && state.flights.length > 0 && state.flights[0].hex === f.hex;
-      const priority = isSel ? 3 : isWatched ? 2 : isClosestLocal ? 1 : 0;
-      const col = isSel ? '#FBBF24' : isWatched ? '#A78BFA' : isClosestLocal ? '#34D399' : '#38BDF8';
-      plotted.push({ f, sx, sy, isSel, isWatched, priority, col });
+    for (const f of radarTargets) {
+      if (!f.hasPos || !Number.isFinite(f.lat) || !Number.isFinite(f.lon)) continue;
+      const posAge = Math.max(0, (now - (f.seenMs || state.lastPollMs || now)) / 1000);
+      const stale = posAge > 45;
+      const trackKnown = f.trackKnown !== false && Number.isFinite(f.track);
+      const pos = !f.onGround && !stale && trackKnown && f.speed > 25
+        ? mfdDestination(f.lat, f.lon, f.track, f.speed * Math.min(posAge, 12) / 3600)
+        : { lat: f.lat, lon: f.lon };
+      if (haversineMiles(state.cfg.lat, state.cfg.lon, pos.lat, pos.lon) / 1.15078 > rangeNm) continue;
+      const point = project(pos.lat, pos.lon);
+      if (point.x < 12 || point.x > w - 12 || point.y < 12 || point.y > h - 12) continue;
+      const selected = !!(active && active.hex === f.hex);
+      const watched = isWatchedAircraft(f);
+      const closest = state.flights[0]?.hex === f.hex;
+      const priority = selected ? 3 : watched ? 2 : closest ? 1 : 0;
+      const col = selected ? '#FBBF24' : watched ? '#C084FC' : closest ? '#34D399' : '#62D9F5';
+      plotted.push({ f, pos, x: point.x, y: point.y, selected, priority, col, stale, trackKnown });
     }
 
-    // Reserve label slots in priority order so crowded quadrants stay crisp and readable
+    // Allocate target labels around markers, preserving selected/watchlisted priority.
+    const reserved = [{ x0: cx - 28, y0: cy - 14, x1: cx + 28, y1: cy + 26 }];
     const byPriority = [...plotted].sort((a, b) => b.priority - a.priority);
-    for (const p of byPriority) {
-      const candidates = [
-        { lx: p.sx + 10, ly: p.sy - 2 },
-        { lx: p.sx - 64, ly: p.sy - 2 },
-        { lx: p.sx + 10, ly: p.sy - 18 },
-        { lx: p.sx + 10, ly: p.sy + 14 }
-      ];
-      let chosen = null;
-      for (const cand of candidates) {
-        if (cand.lx < 8 || cand.lx + 58 > w - 8 || cand.ly - 10 < 8 || cand.ly + 12 > h - 8) continue;
-        const box = { x0: cand.lx - 2, y0: cand.ly - 11, x1: cand.lx + 58, y1: cand.ly + 11 };
-        const overlaps = labelBoxes.some((b) => !(box.x1 < b.x0 || box.x0 > b.x1 || box.y1 < b.y0 || box.y0 > b.y1));
-        if (!overlaps) {
-          chosen = cand;
-          labelBoxes.push(box);
-          break;
-        }
+    for (const target of byPriority) {
+      if (!mfdView.labels && target.priority < 2) continue;
+      const { f, x, y } = target;
+      const altitude = f.onGround ? 'GND' : (f.alt >= 18000 ? 'FL' + Math.round(f.alt / 100) : f.alt + 'FT');
+      const shift = f.onGround || Math.abs(f.vrate) < 300 ? '' : f.vrate > 0 ? ' ↑' : ' ↓';
+      target.line1 = String(f.callsign || f.reg || f.hex).slice(0, 9);
+      target.line2 = target.stale ? 'STALE' : altitude + shift;
+      target.line3 = target.selected && !target.stale ? f.speed + ' KT' : '';
+      ctx.font = '700 10.5px "JetBrains Mono", monospace';
+      const width = Math.max(...[target.line1, target.line2, target.line3].map(t => ctx.measureText(t).width)) + 10;
+      const height = target.line3 ? 37 : 25;
+      const candidates = [[x + 16, y - 13], [x - width - 16, y - 13], [x + 9, y + 14], [x - width - 9, y + 14], [x + 9, y - height - 13], [x - width - 9, y - height - 13]];
+      for (const [lx, ly] of candidates) {
+        const box = { x0: lx, y0: ly, x1: lx + width, y1: ly + height };
+        if (box.x0 < 3 || box.x1 > w - 3 || box.y0 < 3 || box.y1 > h - 3) continue;
+        if (reserved.some(b => !(box.x1 < b.x0 || box.x0 > b.x1 || box.y1 < b.y0 || box.y0 > b.y1))) continue;
+        if (plotted.some(q => q !== target && q.x > box.x0 - 11 && q.x < box.x1 + 11 && q.y > box.y0 - 11 && q.y < box.y1 + 11)) continue;
+        target.label = { lx, ly, width, height };
+        reserved.push(box);
+        break;
       }
-      if (!chosen && p.priority >= 2) {
-        chosen = { lx: p.sx + 10 > w - 68 ? p.sx - 64 : p.sx + 10, ly: p.sy - 2 };
-      }
-      p.labelPos = chosen;
     }
 
-    for (let i = plotted.length - 1; i >= 0; i--) {
-      const { f, sx, sy, isSel, col, labelPos } = plotted[i];
-      const rad = f.track * Math.PI / 180;
-      const s = Math.sin(rad);
-      const c = -Math.cos(rad);
-      const vecLen = f.onGround ? 8 : clamp(12 + f.speed / 28, 13, 28);
-
-      ctx.strokeStyle = col;
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.moveTo(sx, sy);
-      ctx.lineTo(sx + s * vecLen, sy + c * vecLen);
-      ctx.stroke();
-
-      ctx.fillStyle = isSel ? '#F1F5F9' : col;
-      ctx.beginPath();
-      ctx.moveTo(sx + s * 7, sy + c * 7);
-      ctx.lineTo(sx - s * 5 - Math.cos(rad) * 5, sy - c * 5 - Math.sin(rad) * 5);
-      ctx.lineTo(sx - s * 2.5, sy - c * 2.5);
-      ctx.lineTo(sx - s * 5 + Math.cos(rad) * 5, sy - c * 5 + Math.sin(rad) * 5);
-      ctx.closePath();
-      ctx.fill();
-
-      if (isSel) {
-        ctx.strokeStyle = '#FBBF24';
-        ctx.lineWidth = 1.6;
-        ctx.beginPath();
-        ctx.arc(sx, sy, 12, 0, Math.PI * 2);
-        ctx.stroke();
+    // Ground track vectors represent one minute at reported speed, not a flight plan.
+    for (const target of [...plotted].sort((a, b) => a.priority - b.priority)) {
+      const { f, pos, x, y, col, selected, stale, trackKnown, label } = target;
+      ctx.save();
+      ctx.globalAlpha = stale ? .45 : 1;
+      if (mfdView.vectors && !stale && !f.onGround && trackKnown && f.speed > 25) {
+        const predicted = mfdDestination(pos.lat, pos.lon, f.track, f.speed / 60);
+        const end = project(predicted.lat, predicted.lon);
+        ctx.strokeStyle = col; ctx.lineWidth = selected ? 1.7 : 1;
+        ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(end.x, end.y); ctx.stroke();
+        ctx.beginPath(); ctx.arc(end.x, end.y, 2, 0, Math.PI * 2); ctx.stroke();
       }
-
-      if (labelPos) {
-        ctx.font = '700 10.5px "JetBrains Mono", monospace';
-        ctx.fillStyle = isSel ? '#F1F5F9' : col;
-        ctx.fillText(f.callsign.slice(0, 8), labelPos.lx, labelPos.ly);
-
-        ctx.font = '500 9.5px "JetBrains Mono", monospace';
-        ctx.fillStyle = '#CBD5E1';
-        const altTxt = f.onGround ? 'GND' : f.alt >= 18000 ? `FL${Math.round(f.alt / 100)}` : `${f.alt}FT`;
-        ctx.fillText(altTxt, labelPos.lx, labelPos.ly + 11);
+      if (selected) {
+        ctx.strokeStyle = 'rgba(251,191,36,.65)'; ctx.lineWidth = 1;
+        ctx.setLineDash([3, 5]); ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(x, y); ctx.stroke(); ctx.setLineDash([]);
       }
-
-      hitboxes.push({ hex: f.hex, x: sx, y: sy });
+      if (trackKnown || f.onGround) drawMfdAircraft(ctx, x, y, f.track || 0, col, selected, f.onGround);
+      else {
+        ctx.strokeStyle = col; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(x, y - 6); ctx.lineTo(x + 6, y); ctx.lineTo(x, y + 6); ctx.lineTo(x - 6, y); ctx.closePath(); ctx.stroke();
+        if (selected) { ctx.beginPath(); ctx.arc(x, y, 15, 0, Math.PI * 2); ctx.stroke(); }
+      }
+      ctx.restore();
+      if (label) {
+        const { lx, ly, width, height } = label;
+        ctx.fillStyle = 'rgba(7, 15, 20, .87)';
+        ctx.fillRect(lx, ly, width, height);
+        if (selected) { ctx.strokeStyle = col; ctx.lineWidth = 1; ctx.strokeRect(lx, ly, width, height); }
+        mfdText(ctx, target.line1, lx + 4, ly + 11, col, 10.5);
+        mfdText(ctx, target.line2, lx + 4, ly + 22, stale ? '#f5c56d' : '#e0e9ea', 10, 'left', 500);
+        if (target.line3) mfdText(ctx, target.line3, lx + 4, ly + 33, '#e0e9ea', 10, 'left', 500);
+      }
     }
-
-    state.radarHitboxes = hitboxes;
+    state.radarHitboxes = plotted.map(t => ({ hex: t.f.hex, x: t.x, y: t.y, label: t.label }));
+    $('mapPlottedCount').textContent = plotted.length + ' DISPLAYED';
+    $('mapVectorLegend').textContent = mfdView.vectors ? 'TRUE N · 1 MIN VECTORS' : 'TRUE N · VECTORS OFF';
   }
 
   function roundRect(ctx, x, y, w, h, r, fill, stroke) {
@@ -1772,7 +1861,7 @@
   function renderMfd() {
     const rangeNm = getMfdRangeNm();
     $('btnMapZoom').textContent = `RNG: ${rangeNm} NM`;
-    $('mapSectorSummary').textContent = `${state.cfg.city} (${state.flights.length})`;
+    $('mapSectorSummary').textContent = `${state.cfg.city} · SCAN ${state.cfg.radiusNm} NM`;
 
     drawRadarMap();
 
@@ -2034,6 +2123,15 @@
       state.mfdZoomIdx = (state.mfdZoomIdx + 1) % 3;
       renderMfd();
     });
+    for (const [id, property] of [['btnMapLayer', 'basemap'], ['btnMapLabels', 'labels'], ['btnMapVectors', 'vectors']]) {
+      const btn = $(id);
+      btn.addEventListener('click', () => {
+        mfdView[property] = !mfdView[property];
+        btn.setAttribute('aria-pressed', String(mfdView[property]));
+        if (property === 'basemap') btn.textContent = mfdView.basemap ? 'GEO' : 'SCOPE';
+        drawRadarMap();
+      });
+    }
     $('btnMapPoll').addEventListener('click', () => pollSectorTraffic());
     $('btnMfdOpenPfd').addEventListener('click', () => switchTab('pfd'));
 
@@ -2044,7 +2142,9 @@
       let best = null;
       let bestD = 24 * 24;
       for (const hb of state.radarHitboxes) {
-        const d = (hb.x - x) ** 2 + (hb.y - y) ** 2;
+        const l = hb.label;
+        const inLabel = l && x >= l.lx && x <= l.lx + l.width && y >= l.ly && y <= l.ly + l.height;
+        const d = inLabel ? 0 : (hb.x - x) ** 2 + (hb.y - y) ** 2;
         if (d < bestD) { bestD = d; best = hb; }
       }
       if (best) selectFlightByHex(best.hex, false);
@@ -2052,7 +2152,7 @@
 
     $('mfdTrafficList').addEventListener('click', (e) => {
       const row = e.target.closest('[data-hex]');
-      if (row) selectFlightByHex(row.dataset.hex, state.cfg.layout !== 'split');
+      if (row) selectFlightByHex(row.dataset.hex, false);
     });
 
     // Watchlist management

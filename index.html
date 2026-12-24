@@ -13,7 +13,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./styles.css?v=20261224map">
 </head>
 <body>
   <!-- Night-mode safe brightness dimmer overlay (never drops below 20% visibility) -->
@@ -220,17 +220,33 @@
       </section>
 
       <!-- ==================== SCREEN 2: MFD RADAR MAP ==================== -->
-      <section class="screen-panel" id="screenMap" aria-label="MFD Radar Scope">
+      <section class="screen-panel" id="screenMap" aria-label="MFD geographic traffic map">
         <div class="subscreen-toolbar">
           <button class="tool-btn tool-back mono" data-goto="pfd">&lt; PFD</button>
-          <button class="tool-btn tool-amber mono" id="btnMapZoom" title="Cycle Radar Zoom (0.5x / 1x / 2x)">RNG: 25 NM</button>
+          <button class="tool-btn tool-amber mono" id="btnMapZoom" title="Cycle display range without changing ADS-B scan radius">RNG: 25 NM</button>
           <div class="toolbar-status mono" id="mapSectorSummary">Frederick, MD (0)</div>
           <button class="tool-btn tool-green mono" id="btnMapPoll">POLL</button>
         </div>
 
         <div class="mfd-body">
           <div class="radar-canvas-card">
-            <canvas id="radarCanvas" class="radar-canvas"></canvas>
+            <div class="mfd-map-header mono">
+              <div class="mfd-map-mode"><span class="mfd-north">N ↑</span><span>TRACK MAP</span><span class="mfd-map-status" id="mapDisplayStatus" role="status">MAP LOADING</span></div>
+              <div class="mfd-map-controls" aria-label="Map overlays">
+                <button id="btnMapLayer" class="map-layer-btn mono" type="button" aria-pressed="true" title="Toggle geographic basemap">GEO</button>
+                <button id="btnMapLabels" class="map-layer-btn mono" type="button" aria-pressed="true" title="Toggle all traffic labels; selected and watched aircraft remain labeled">LABELS</button>
+                <button id="btnMapVectors" class="map-layer-btn mono" type="button" aria-pressed="true" title="Toggle one-minute ground track vectors">VECTORS</button>
+              </div>
+            </div>
+            <div class="mfd-map-viewport">
+              <canvas id="radarCanvas" class="radar-canvas" aria-label="North-up traffic map with range rings and aircraft positions. Select aircraft using the sector target list."></canvas>
+            </div>
+            <div class="mfd-map-info mono">
+              <span id="mapPlottedCount">0 DISPLAYED</span>
+              <span id="mapVectorLegend">TRUE N · 1 MIN VECTORS</span>
+              <span>NOT FOR NAVIGATION</span>
+            </div>
+            <div class="mfd-map-credit" id="mapAttribution">Map &copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions" target="_blank" rel="noopener">CARTO</a></div>
             <div class="radar-legend mono">
               <span><i class="lg-dot lg-green"></i>#1 CLOSEST</span>
               <span><i class="lg-dot lg-amber"></i>SELECTED</span>
@@ -412,6 +428,6 @@
     </div>
   </div>
 
-  <script src="./app.js?v=20261219b"></script>
+  <script src="./app.js?v=20261224map"></script>
 </body>
 </html>
