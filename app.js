@@ -1324,12 +1324,12 @@
     while (mfdView.tiles.size > 128) mfdView.tiles.delete(mfdView.tiles.keys().next().value);
     entry.img.onload = () => { entry.status = 'ready'; };
     entry.img.onerror = () => { entry.status = 'error'; entry.failedAt = Date.now(); };
-    entry.img.src = 'https://basemaps.cartocdn.com/dark_all/' + key + '.png';
+    entry.img.src = 'https://tile.openstreetmap.org/' + key + '.png';
     return entry;
   }
 
   function drawMfdBasemap(ctx, w, h, p) {
-    ctx.fillStyle = '#11191e';
+    ctx.fillStyle = mfdView.basemap && !p.polar ? '#e3e7e5' : '#11191e';
     ctx.fillRect(0, 0, w, h);
     if (!mfdView.basemap || p.polar) {
       // Geographic traffic projection is retained if cartography is hidden or unavailable.
@@ -1359,8 +1359,6 @@
         else failed++;
       }
     }
-    ctx.fillStyle = 'rgba(9, 22, 26, .14)';
-    ctx.fillRect(0, 0, w, h);
     return loading ? 'MAP LOADING' : failed ? (ready ? 'MAP PARTIAL' : 'MAP UNAVAILABLE') : ready ? 'MAP' : 'SCOPE';
   }
 
@@ -1423,7 +1421,13 @@
     const rangeNm = getMfdRangeNm();
     const p = mfdProjection(w, h, rangeNm);
     const { cx, cy, project } = p;
-    const layerStatus = drawMfdBasemap(ctx, w, h, p);
+    const baseCanvas = $('mfdBaseCanvas');
+    if (baseCanvas.width !== bw || baseCanvas.height !== bh) { baseCanvas.width = bw; baseCanvas.height = bh; }
+    const baseCtx = baseCanvas.getContext('2d');
+    baseCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    baseCanvas.classList.toggle('mfd-basemap-dark', mfdView.basemap && !p.polar);
+    const layerStatus = drawMfdBasemap(baseCtx, w, h, p);
+    ctx.clearRect(0, 0, w, h);
     const age = state.lastPollMs ? Math.round((Date.now() - state.lastPollMs) / 1000) : null;
     const feed = age == null ? 'FEED PENDING' : !state.isOnline || age > 45 ? 'FEED STALE · ' + age + 's' : 'ADS-B · ' + age + 's';
     const statusEl = $('mapDisplayStatus');

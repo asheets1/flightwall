@@ -1564,3 +1564,8 @@ html, body {
   .app-shell.layout-split #screenMap .mfd-map-viewport { height: clamp(320px, 49dvh, 520px); }
   .app-shell.layout-split #screenMap .traffic-list-scroll { max-height: 200px; }
 }
+
+/* The geographic underlay is processed separately from the high-contrast symbols. */
+.mfd-basemap { position: absolute; inset: 0; width: 100%; height: 100%; display: block; pointer-events: none; }
+.mfd-basemap-dark { filter: invert(1) hue-rotate(180deg) saturate(.45) brightness(.74) contrast(1.05); }
+#screenMap .radar-canvas { position: relative; z-index: 1; }
